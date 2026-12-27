@@ -1,0 +1,17 @@
+# Go 构建产物
+/go/summaryboyk
+/go/bin/
+*.exe
+*.test
+*.out
+
+# macOS
+.DS_Store
+
+# 编辑器
+*.xcuserdata/
+.vscode/
+.idea/
+
+# agent 本机状态（不随仓库分发）
+.codewhale/
