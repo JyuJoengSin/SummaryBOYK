@@ -99,11 +99,9 @@ Safari 端：安装 [Userscripts](https://apps.apple.com/app/userscripts/id14632
 Safari side: install [Userscripts](https://apps.apple.com/app/userscripts/id1463298887) (App Store),
 copy `userscripts/summaryboyk.user.js` into Userscripts' script directory, and open the Userscripts popup once to reload.
 
-页面效果：右下角出现「总结本页」；选中文字出现「总结选区」气泡；右上角面板展示标题、概述、要点、分节与本次消耗；「保存 Markdown」写入 `~/Downloads/SummaryBOYK/<标题>.md`。
+页面效果：右侧边缘中下部出现可拖动的「总结本页」按钮（拖动后位置会记住，避开页面自带按钮）；选中文字出现「总结选区」气泡；快捷键 Alt+Shift+S 有选区总结选区、否则总结整页；右上角面板展示标题、概述、要点、分节与本次消耗；「保存 Markdown」写入 `~/Downloads/SummaryBOYK/<标题>.md`。
 
-On the page: a "总结本页" (Summarize this page) button appears at the bottom right; selecting text shows a
-"总结选区" (Summarize selection) bubble; the top-right panel shows title, abstract, key points, sections and
-the cost of the call; "保存 Markdown" (Save Markdown) writes `~/Downloads/SummaryBOYK/<title>.md`.
+On the page: a draggable "总结本页" (Summarize this page) button sits at the lower-right edge (drag to move it; the position is remembered per browser so it can dodge built-in page buttons); selecting text shows a "总结选区" (Summarize selection) bubble; Alt+Shift+S summarizes the selection, or the whole page when nothing is selected; the top-right panel shows title, abstract, key points, sections and the cost of the call; "保存 Markdown" (Save Markdown) writes `~/Downloads/SummaryBOYK/<title>.md`.
 
 ## 总结引擎 / Summarization Engine
 

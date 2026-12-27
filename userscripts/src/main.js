@@ -8,6 +8,7 @@
   const SERVICE = "http://127.0.0.1:8787";
   const ROOT_ID = "summaryboyk-root";
   const TARGET_LANGUAGE = "zh-Hans";
+  const FAB_POS_KEY = "summaryboyk.fab.pos.v1"; // GM 存储：按钮位置（视口宽高的 0..1 比例）
 
   // ---------------------------------------------------------------------------
   // 工具函数
@@ -291,7 +292,7 @@
   }
 
   // ---------------------------------------------------------------------------
-  // 交互入口：选中文字 → 气泡按钮；右下角固定按钮 → 总结整页
+  // 交互入口：选中文字 → 气泡按钮；可拖动「总结本页」按钮 / Alt+Shift+S → 总结
   // ---------------------------------------------------------------------------
 
   let pill = null;
@@ -340,13 +341,15 @@
         box-shadow: 0 4px 14px rgba(0,0,0,.25);
       }
       .summaryboyk-pill:hover { background: #163b6b; }
-      .summaryboyk-pagebtn {
-        position: fixed; right: 18px; bottom: 18px; z-index: 2147483646; cursor: pointer;
+      .summaryboyk-fab {
+        position: fixed; z-index: 2147483646; cursor: grab;
         background: #1c4a85; color: #fff; border: none; border-radius: 999px;
         padding: 8px 14px; font: 12px/1.3 -apple-system, "PingFang SC", sans-serif;
         box-shadow: 0 4px 14px rgba(0,0,0,.25); opacity: .85;
+        touch-action: none; user-select: none; -webkit-user-select: none;
       }
-      .summaryboyk-pagebtn:hover { opacity: 1; }
+      .summaryboyk-fab:hover { opacity: 1; }
+      .summaryboyk-fab.dragging { cursor: grabbing; opacity: 1; }
     `;
     (document.head || document.documentElement).appendChild(style);
   }
@@ -384,15 +387,165 @@
       if (pill && e.target !== pill) hidePill();
     });
 
-    // 右下角固定按钮：总结整页
-    if (!document.getElementById("summaryboyk-pagebtn")) {
+    // 悬浮按钮「总结本页」：可拖动，位置存 GM；点击（未拖动）才触发总结。
+    // 默认放在右侧边缘、垂直约 62% 处，避开右下角常见的页面按钮（如知乎）。
+    if (!document.getElementById("summaryboyk-fab")) {
       const btn = document.createElement("button");
-      btn.id = "summaryboyk-pagebtn";
-      btn.className = "summaryboyk-pagebtn";
+      btn.id = "summaryboyk-fab";
+      btn.className = "summaryboyk-fab";
+      btn.type = "button";
       btn.textContent = "总结本页";
-      btn.addEventListener("click", () => summarizePage());
+      btn.title = "点击总结整页；按住拖动可改位置（Alt+Shift+S 快捷键）";
       document.documentElement.appendChild(btn);
+      setupFab(btn);
     }
+
+    // 快捷键：Alt+Shift+S 有选区则总结选区，否则总结整页。
+    // macOS 上 Alt 会改变 key 字符，所以用 e.code === "KeyS" 判断。
+    document.addEventListener(
+      "keydown",
+      (e) => {
+        if (!e.altKey || !e.shiftKey || e.metaKey || e.ctrlKey) return;
+        if (e.code !== "KeyS" && String(e.key).toLowerCase() !== "s") return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (busy) return;
+        const sel = window.getSelection();
+        const text = sel ? sel.toString().trim() : "";
+        if (text) summarizeSelection();
+        else summarizePage();
+      },
+      true
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // 可拖动悬浮按钮
+  // ---------------------------------------------------------------------------
+
+  let fabPos = null; // 记忆的位置（比例）；null 表示默认位置
+
+  function clampPos(left, top, w, h) {
+    const maxL = Math.max(4, window.innerWidth - w - 4);
+    const maxT = Math.max(4, window.innerHeight - h - 4);
+    return {
+      left: Math.min(Math.max(4, left), maxL),
+      top: Math.min(Math.max(4, top), maxT),
+    };
+  }
+
+  function placeFab(btn) {
+    const w = btn.offsetWidth || 80;
+    const h = btn.offsetHeight || 32;
+    let left, top;
+    if (fabPos && typeof fabPos.x === "number" && typeof fabPos.y === "number") {
+      left = fabPos.x * Math.max(0, window.innerWidth - w);
+      top = fabPos.y * Math.max(0, window.innerHeight - h);
+    } else {
+      left = window.innerWidth - w - 18;
+      top = window.innerHeight * 0.62;
+    }
+    const p = clampPos(left, top, w, h);
+    btn.style.left = p.left + "px";
+    btn.style.top = p.top + "px";
+  }
+
+  async function saveFabPos(btn) {
+    const w = btn.offsetWidth || 80;
+    const h = btn.offsetHeight || 32;
+    const vw = Math.max(1, window.innerWidth - w);
+    const vh = Math.max(1, window.innerHeight - h);
+    const rect = btn.getBoundingClientRect();
+    fabPos = {
+      x: Math.min(1, Math.max(0, rect.left / vw)),
+      y: Math.min(1, Math.max(0, rect.top / vh)),
+    };
+    try {
+      if (typeof GM.setValue === "function") await GM.setValue(FAB_POS_KEY, fabPos);
+    } catch (e) {
+      // 持久化失败不影响本次拖动
+    }
+  }
+
+  function setupFab(btn) {
+    // 先按记忆位置摆放（异步读取 GM 存储）。
+    try {
+      if (typeof GM.getValue === "function") {
+        GM.getValue(FAB_POS_KEY, null)
+          .then((v) => {
+            if (v && typeof v.x === "number" && typeof v.y === "number") {
+              fabPos = v;
+              placeFab(btn);
+            }
+          })
+          .catch(() => {});
+      }
+    } catch (e) {
+      // ignore
+    }
+    placeFab(btn);
+
+    let dragging = false;
+    let moved = false;
+    let startX = 0;
+    let startY = 0;
+    let originLeft = 0;
+    let originTop = 0;
+
+    btn.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      dragging = true;
+      moved = false;
+      startX = e.clientX;
+      startY = e.clientY;
+      const rect = btn.getBoundingClientRect();
+      originLeft = rect.left;
+      originTop = rect.top;
+      try {
+        btn.setPointerCapture(e.pointerId);
+      } catch (err) {
+        // ignore
+      }
+      btn.classList.add("dragging");
+      e.preventDefault();
+    });
+
+    btn.addEventListener("pointermove", (e) => {
+      if (!dragging) return;
+      const dx = e.clientX - startX;
+      const dy = e.clientY - startY;
+      if (!moved && Math.hypot(dx, dy) < 5) return; // 小于阈值视为点击抖动
+      moved = true;
+      const p = clampPos(originLeft + dx, originTop + dy, btn.offsetWidth || 80, btn.offsetHeight || 32);
+      btn.style.left = p.left + "px";
+      btn.style.top = p.top + "px";
+    });
+
+    const finish = (e, cancelled) => {
+      if (!dragging) return;
+      dragging = false;
+      btn.classList.remove("dragging");
+      try {
+        if (e && e.pointerId != null) btn.releasePointerCapture(e.pointerId);
+      } catch (err) {
+        // ignore
+      }
+      if (cancelled) return;
+      if (moved) {
+        saveFabPos(btn);
+      } else {
+        if (!busy) summarizePage();
+      }
+    };
+    btn.addEventListener("pointerup", (e) => finish(e, false));
+    btn.addEventListener("pointercancel", (e) => finish(e, true));
+    // 键盘可达性：聚焦后按 Enter / Space 会派发 detail === 0 的 click；
+    // 鼠标/触控的 click（detail >= 1）已由 pointerup 处理，这里不重复触发。
+    btn.addEventListener("click", (e) => {
+      if (e.detail === 0 && !busy) summarizePage();
+    });
+
+    window.addEventListener("resize", () => placeFab(btn));
   }
 
   setupListeners();
