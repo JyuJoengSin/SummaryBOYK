@@ -266,6 +266,34 @@ curl -X POST http://127.0.0.1:8787/export \
 `Summary` JSON：`title`, `abstract`, `keyPoints`, `sections`, `images`（恒为空数组，不解析图片 / always an empty array, images are not parsed）, `transcript`, `provenance`, `usage`。
 `usage` 含 / contains `calls`, `promptTokens`, `completionTokens`, `cacheHitTokens`, `cacheMissTokens`, `totalTokens`, `costCNY`, `pricingNote`。
 
+## 安全 / Security
+
+中文（BYOK：用的是你自己的密钥，以下说明你可以自行核验）
+
+- **无内置密钥、无遥测**：程序不携带任何密钥，不向第三方上报数据；除你配置的 LLM 端点与本地回环外没有其他网络请求。
+- **密钥只从本机读取**，优先级：环境变量 → `~/.config/summaryboyk/config.json` → `codewhale auth` 凭据库。
+  含密钥的配置文件由 `setup` / `install` 建为目录 0700、文件 0600；日志不记录正文与密钥，终端展示只给掩码。
+- **权限边界**：0600 只挡同机其他系统用户；同一 macOS 账号下的进程（包括你自己的终端、脚本、agent）仍可读。
+  要降低泄露损失，建议用 DeepSeek 后台的子账号 / 限额 key，并定期轮换 —— 这比加密存储更有效。
+- **本地服务只绑 `127.0.0.1`**；只放行 `safari-web-extension://` 来源的 CORS（其他 `Origin` 一律 403）；
+  `POST /summarize`、`POST /export` 必须 `Content-Type: application/json`（否则 415），防止普通网页靠简单请求消耗你的额度。
+- 不要用 `--api-key` 命令行参数（会留在 shell 历史），改用 `summaryboyk setup` 的掩码输入。
+- 页面正文会发送给你配置的 LLM 提供商（默认 DeepSeek）；对敏感页面请自行判断是否总结。
+
+English (BYOK: your own key; everything below is verifiable in this repo)
+
+- **No built-in keys, no telemetry.** The program ships no credentials and reports nothing; beyond your configured
+  LLM endpoint and local loopback there are no other network requests.
+- **Keys are read locally only**, in order: env vars → `~/.config/summaryboyk/config.json` → `codewhale auth` store.
+  The key file written by `setup` / `install` is 0700 dir / 0600 file; logs never include body text or keys; terminal display is masked.
+- **Permission boundary:** 0600 stops other system users, not processes running as your macOS account (your shell,
+  scripts, agents). To limit damage, use a scoped / rate-limited DeepSeek key and rotate it — stronger than any local obfuscation.
+- **The local service binds `127.0.0.1` only**, echoes CORS `Allow-Origin` only for `safari-web-extension://`
+  (other `Origin`s get 403), and requires `Content-Type: application/json` on `POST /summarize` and `POST /export`
+  (else 415) so plain web pages cannot burn your quota via simple requests.
+- Avoid `--api-key` on the command line (it lands in shell history); use the masked prompt in `summaryboyk setup`.
+- Page text is sent to the LLM provider you configured (DeepSeek by default); skip sensitive pages.
+
 ## 已验证 / Verified
 
 - `go vet ./...`、`gofmt -l .`、`go build` 通过；`go test ./... -count=1` **90 项全部通过**
