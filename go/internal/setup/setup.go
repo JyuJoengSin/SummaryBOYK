@@ -1,7 +1,8 @@
 // Package setup 提供 SummaryBOYK 的交互式初始配置向导（基于 charmbracelet/huh）。
 //
 // 向导只在终端（TTY）下运行：选择提供方 → 输入 API key（掩码，不回显）→
-// 用 GET /models 验证 → 写入 ~/.config/summaryboyk/config.json（目录 0700、文件 0600）→
+// 用 GET /models 验证 → 选择可选功能（OCR / 视频提取音频，缺失依赖可现场引导安装）→
+// 写入 ~/.config/summaryboyk/config.json（目录 0700、文件 0600）→
 // 可选安装 LaunchAgent 常驻服务。问答通过 Prompter 接口抽象，测试可替换为脚本实现。
 package setup
 
@@ -17,6 +18,7 @@ import (
 	xterm "github.com/charmbracelet/x/term"
 
 	"summaryboyk/internal/config"
+	"summaryboyk/internal/features"
 	"summaryboyk/internal/llm"
 )
 
@@ -60,6 +62,7 @@ func metaFor(provider string) providerMeta {
 type Prompter interface {
 	SelectProvider(current string) (string, error)
 	InputAPIKey(provider, current string) (string, error)
+	SelectFeatures(current []string) ([]string, error)
 	Confirm(title, description string, value bool) (bool, error)
 }
 
@@ -168,6 +171,50 @@ func (h HuhPrompter) Confirm(title, description string, value bool) (bool, error
 	return value, nil
 }
 
+// SelectFeatures 让用户多选可选功能（OCR / 视频提取音频）。
+// 选项描述附带当前依赖状态；current 为已启用的功能（初始选中）。
+func (h HuhPrompter) SelectFeatures(current []string) ([]string, error) {
+	selected := make([]string, 0, len(current))
+	valid := make(map[string]bool, len(current))
+	for _, f := range current {
+		if features.Known(f) {
+			selected = append(selected, strings.ToLower(strings.TrimSpace(f)))
+			valid[strings.ToLower(strings.TrimSpace(f))] = true
+		}
+	}
+	if len(selected) == 0 {
+		// 默认：OCR 本机就绪即可选；视频转录依赖已全部就绪时也默认选中。
+		if features.Ready(features.OCR) {
+			selected = append(selected, features.OCR)
+		}
+		if features.Ready(features.VideoAudio) {
+			selected = append(selected, features.VideoAudio)
+		}
+	}
+
+	options := make([]huh.Option[string], 0, len(features.All()))
+	for _, info := range features.All() {
+		status, ok := features.StatusLine(info)
+		label := info.Label + " — " + info.Description
+		if !ok {
+			label += "（" + status + "）"
+		}
+		options = append(options, huh.NewOption(label, info.Name).Selected(valid[info.Name]))
+	}
+
+	form := h.form(
+		huh.NewMultiSelect[string]().
+			Title("选择可选功能").
+			Description("空格勾选/取消，回车确认；缺失依赖会询问是否现在安装；可留空只做文本总结").
+			Options(options...).
+			Value(&selected),
+	)
+	if err := runForm(form); err != nil {
+		return nil, err
+	}
+	return features.Normalize(selected)
+}
+
 // VerifyKey 用 GET /models 验证 key 是否有效（不消耗生成额度）。
 func VerifyKey(provider, key, baseURL string) error {
 	preset := config.PresetFor(provider)
@@ -194,6 +241,9 @@ type Wizard struct {
 	Prompter Prompter
 	// Verify 为空时不做网络验证。
 	Verify func(provider, key string) error
+	// InstallFeature 安装/准备一个可选功能的依赖（如 brew install、下载模型）。
+	// 为空时只打印安装命令，不自动安装。
+	InstallFeature func(ctx context.Context, name string) error
 	// Out 用于打印非表单的提示行；为空时丢弃。
 	Out io.Writer
 }
@@ -214,6 +264,12 @@ type Options struct {
 	AskInstall bool
 	// InstallTitle 覆盖询问安装时的标题；为空时用默认文案。
 	InstallTitle string
+	// AskFeatures 为 true 时让用户多选可选功能（OCR / 视频提取音频），
+	// 并对缺失的依赖询问是否现在安装。
+	AskFeatures bool
+	// Features 指定功能（不询问）；FeaturesSet 为 true 时以它为准（可为空表示不启用任何功能）。
+	Features    []string
+	FeaturesSet bool
 }
 
 // Result 是向导结果；配置此时已写入 ConfigPath（0600）。
@@ -222,9 +278,11 @@ type Result struct {
 	APIKey   string
 	File     config.FileConfig
 	Install  bool
+	Features []string
 }
 
-// Run 执行向导：选择提供方（可选）→ 输入 key → 验证（可重试）→ 保存配置 → 询问安装（可选）。
+// Run 执行向导：选择提供方（可选）→ 输入 key → 验证（可重试）→
+// 选择可选功能（可选）→ 保存配置 → 询问安装（可选）。
 func (w *Wizard) Run(opts Options) (Result, error) {
 	if strings.TrimSpace(opts.ConfigPath) == "" {
 		return Result{}, errors.New("setup: ConfigPath is required")
@@ -290,6 +348,61 @@ func (w *Wizard) Run(opts Options) (Result, error) {
 	}
 
 	file.APIKey = key
+
+	// 可选功能：OCR / 视频提取音频。
+	// 优先级：opts.Features（命令行指定）> 向导多选（AskFeatures）> 已有配置。
+	var selected []string
+	switch {
+	case opts.FeaturesSet:
+		normalized, ferr := features.Normalize(opts.Features)
+		if ferr != nil {
+			return Result{}, ferr
+		}
+		selected = normalized
+	case opts.AskFeatures:
+		picked, ferr := p.SelectFeatures(file.Features)
+		if ferr != nil {
+			return Result{}, ferr
+		}
+		selected = picked
+	default:
+		selected = append([]string(nil), file.Features...)
+	}
+	selected, ferr := features.Normalize(selected)
+	if ferr != nil {
+		return Result{}, ferr
+	}
+	file.Features = selected
+
+	// 对选中的功能逐项检查依赖：缺失时告知安装命令并询问是否现在安装。
+	for _, name := range selected {
+		if err := features.EnsureDeps(name); err == nil {
+			fmt.Fprintf(out, "✓ 功能 %s 依赖已就绪\n", featureLabel(name))
+			continue
+		}
+		fmt.Fprintf(out, "%s\n", describeMissingDeps(name))
+		if w.InstallFeature == nil {
+			continue
+		}
+		ans, cerr := p.Confirm(
+			"现在安装「"+featureLabel(name)+"」的缺失依赖？",
+			features.InstallPrompt(name),
+			true,
+		)
+		if cerr != nil {
+			return Result{}, cerr
+		}
+		if !ans {
+			fmt.Fprintf(out, "  已跳过安装；之后可重新运行 summaryboyk setup，或按上面的命令手动安装\n")
+			continue
+		}
+		if ierr := w.InstallFeature(context.Background(), name); ierr != nil {
+			fmt.Fprintf(out, "安装失败：%v\n", ierr)
+			continue
+		}
+		fmt.Fprintf(out, "✓ 功能 %s 依赖已安装\n", featureLabel(name))
+	}
+
 	if err := config.Save(opts.ConfigPath, file); err != nil {
 		return Result{}, err
 	}
@@ -312,11 +425,26 @@ func (w *Wizard) Run(opts Options) (Result, error) {
 		install = ans
 	}
 
-	return Result{Provider: provider, APIKey: key, File: file, Install: install}, nil
+	return Result{Provider: provider, APIKey: key, File: file, Install: install, Features: selected}, nil
 }
 
 // IsTerminal 报告给定文件描述符是否是交互终端。
 // 不用 os.ModeCharDevice 判断：/dev/null 也是字符设备，但并不是终端。
 func IsTerminal(fd uintptr) bool {
 	return xterm.IsTerminal(fd)
+}
+
+// featureLabel 返回功能的中文标签；未知功能名原样返回。
+func featureLabel(name string) string {
+	for _, info := range features.All() {
+		if info.Name == name {
+			return info.Label
+		}
+	}
+	return name
+}
+
+// describeMissingDeps 返回功能缺失依赖的安装命令说明。
+func describeMissingDeps(name string) string {
+	return fmt.Sprintf("功能 %s 依赖未就绪：\n%s", featureLabel(name), features.InstallHint(name))
 }

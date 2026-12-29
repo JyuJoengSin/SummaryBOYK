@@ -2,6 +2,10 @@ package transcribe
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -178,4 +182,115 @@ func TestAudioRejectsMissingFile(t *testing.T) {
 	if _, err := Audio(context.Background(), "", Options{}); err == nil {
 		t.Fatal("expected error for empty path")
 	}
+}
+
+func TestCheckDependenciesReportsMissing(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	old := fallbackDirs
+	fallbackDirs = nil
+	t.Cleanup(func() { fallbackDirs = old })
+	t.Setenv(EnvModel, filepath.Join(t.TempDir(), "missing.bin"))
+	deps := CheckDependencies(Options{})
+	if len(deps) != 3 {
+		t.Fatalf("deps = %d, want 3", len(deps))
+	}
+	for _, dep := range deps {
+		if dep.OK {
+			t.Errorf("dep %s should be missing", dep.Name)
+		}
+		if dep.InstallCmd == "" {
+			t.Errorf("dep %s missing install guidance", dep.Name)
+		}
+	}
+}
+
+func TestEnsureModelExistingVerifiedSkipsDownload(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "model.bin")
+	content := []byte("fake-model")
+	if err := os.WriteFile(target, content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oldSum := modelSHA256
+	modelSHA256 = sha256Hex(content)
+	t.Cleanup(func() { modelSHA256 = oldSum })
+	// 不应发起任何网络请求：URL 指向不可达地址。
+	t.Setenv(EnvModelURL, "http://127.0.0.1:1/never")
+	if err := EnsureModel(context.Background(), target, nil); err != nil {
+		t.Fatalf("EnsureModel: %v", err)
+	}
+}
+
+func TestEnsureModelDownloadsAndVerifies(t *testing.T) {
+	content := []byte("downloaded-model-bytes")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(content)
+	}))
+	defer srv.Close()
+	t.Setenv(EnvModelURL, srv.URL)
+	oldSum := modelSHA256
+	modelSHA256 = sha256Hex(content)
+	t.Cleanup(func() { modelSHA256 = oldSum })
+
+	target := filepath.Join(t.TempDir(), "nested", "model.bin")
+	var reports int
+	if err := EnsureModel(context.Background(), target, func(downloaded, total int64) {
+		reports++
+		if downloaded != int64(len(content)) || total != int64(len(content)) {
+			t.Errorf("progress = %d/%d", downloaded, total)
+		}
+	}); err != nil {
+		t.Fatalf("EnsureModel: %v", err)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil || string(got) != string(content) {
+		t.Fatalf("model content = %q err=%v", got, err)
+	}
+	if reports < 1 {
+		t.Errorf("progress callback not called")
+	}
+	if _, err := os.Stat(target + ".part"); !os.IsNotExist(err) {
+		t.Errorf("part file left behind")
+	}
+}
+
+func TestEnsureModelRejectsChecksumMismatch(t *testing.T) {
+	content := []byte("corrupted")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(content)
+	}))
+	defer srv.Close()
+	t.Setenv(EnvModelURL, srv.URL)
+	oldSum := modelSHA256
+	modelSHA256 = strings.Repeat("0", 64)
+	t.Cleanup(func() { modelSHA256 = oldSum })
+
+	target := filepath.Join(t.TempDir(), "model.bin")
+	err := EnsureModel(context.Background(), target, nil)
+	if err == nil || !strings.Contains(err.Error(), "校验失败") {
+		t.Fatalf("expected checksum error, got %v", err)
+	}
+	if _, statErr := os.Stat(target); !os.IsNotExist(statErr) {
+		t.Errorf("target should not exist after checksum failure")
+	}
+	if _, statErr := os.Stat(target + ".part"); !os.IsNotExist(statErr) {
+		t.Errorf("part file should be removed")
+	}
+}
+
+func TestEnsureModelRejectsHTTPError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+	t.Setenv(EnvModelURL, srv.URL)
+	target := filepath.Join(t.TempDir(), "model.bin")
+	if err := EnsureModel(context.Background(), target, nil); err == nil || !strings.Contains(err.Error(), "HTTP 404") {
+		t.Fatalf("expected HTTP 404 error, got %v", err)
+	}
+}
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
 }

@@ -32,6 +32,8 @@ type Input struct {
 	Title *string
 	// Transcript 是视频/音频转录结果；非空时原样写入输出并标记 hadTranscript。
 	Transcript *Transcript
+	// OCR 是图片 OCR 结果；非空时原样写入输出并标记 hadOCR。
+	OCR *OCRResult
 }
 
 // Summarize 执行总结。流程参考 Chain-of-Density（arXiv:2309.04269）：
@@ -65,6 +67,7 @@ func (s *Summarizer) Summarize(ctx context.Context, in Input, opts Options) (Sum
 		Brief:        brief,
 		SourceLength: sourceLen,
 		Timestamps:   in.Kind == "video" && opts.IncludeTimestamps,
+		OCR:          in.OCR != nil,
 	})
 
 	var usage llm.Usage
@@ -169,11 +172,13 @@ func (s *Summarizer) Summarize(ctx context.Context, in Input, opts Options) (Sum
 		Sections:   sections,
 		Images:     []ImageRef{},
 		Transcript: in.Transcript,
+		OCR:        in.OCR,
 		Provenance: Provenance{
 			InputKind:     in.Kind,
 			Provider:      s.provider.Name(),
 			Model:         s.provider.Model(),
 			ProcessedAt:   s.now().UTC(),
+			HadOCR:        in.OCR != nil,
 			HadTranscript: in.Transcript != nil,
 		},
 		Usage: s.usageSummary(usage, calls),

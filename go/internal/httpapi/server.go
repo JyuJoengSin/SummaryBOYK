@@ -11,6 +11,7 @@ package httpapi
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +27,7 @@ import (
 
 	"summaryboyk/internal/extract"
 	"summaryboyk/internal/llm"
+	"summaryboyk/internal/ocr"
 	"summaryboyk/internal/summary"
 	"summaryboyk/internal/transcribe"
 )
@@ -52,6 +54,10 @@ type RequestOptions struct {
 	IncludeTimestamps *bool  `json:"includeTimestamps,omitempty"`
 	ChunkSize         *int   `json:"chunkSize,omitempty"`
 	KeepImages        *bool  `json:"keepImages,omitempty"`
+	// OCRLanguages 是图片 OCR 的识别语言（例如 ["zh-Hans","en-US"]）；缺省用默认语言。
+	OCRLanguages []string `json:"ocrLanguages,omitempty"`
+	// OCRFast 为 true 时用 Vision 快速识别级别。
+	OCRFast *bool `json:"ocrFast,omitempty"`
 }
 
 // Handler 实现 http.Handler。
@@ -242,11 +248,21 @@ func (h *Handler) handleSummarize(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, result)
 }
 
-// toInputContext 同 toInput，但 video 输入需要调用 ffmpeg/whisper-cli 转录。
+// toInputContext 同 toInput，但 video 输入需要 ffmpeg/whisper-cli 转录，
+// screenshot 输入需要调用本地 OCR（macOS Vision）识别图片文字。
 func toInputContext(ctx context.Context, req Request) (summary.Input, summary.Options, error) {
-	if strings.ToLower(strings.TrimSpace(req.Kind)) != "video" {
+	switch strings.ToLower(strings.TrimSpace(req.Kind)) {
+	case "video":
+		return toVideoInput(ctx, req)
+	case "screenshot":
+		return toScreenshotInput(ctx, req)
+	default:
 		return toInput(req)
 	}
+}
+
+// toVideoInput 处理 kind=video：path 指向本机视频/音频，ffmpeg + whisper-cli 转录。
+func toVideoInput(ctx context.Context, req Request) (summary.Input, summary.Options, error) {
 	opts := requestOptions(req.Options)
 	if err := validateStyle(opts); err != nil {
 		return summary.Input{}, opts, err
@@ -271,6 +287,74 @@ func toInputContext(ctx context.Context, req Request) (summary.Input, summary.Op
 	return in, opts, nil
 }
 
+// toScreenshotInput 处理 kind=screenshot：content 为 base64 图片（可带 data URL 前缀），
+// 或 path 指向本机图片文件。OCR 在本机用系统 Vision 完成，图片不上传。
+func toScreenshotInput(ctx context.Context, req Request) (summary.Input, summary.Options, error) {
+	opts := requestOptions(req.Options)
+	if err := validateStyle(opts); err != nil {
+		return summary.Input{}, opts, err
+	}
+	ocrOpts := ocr.Options{Languages: opts.OCRLanguages}
+	if req.Options != nil && req.Options.OCRFast != nil {
+		ocrOpts.Fast = *req.Options.OCRFast
+	}
+
+	var (
+		res *summary.OCRResult
+		err error
+	)
+	switch {
+	case req.Content != nil && strings.TrimSpace(*req.Content) != "":
+		data, derr := decodeImageBase64(*req.Content)
+		if derr != nil {
+			return summary.Input{}, opts, derr
+		}
+		res, err = ocr.RecognizeBytes(ctx, data, ocrOpts)
+	case req.Path != nil && strings.TrimSpace(*req.Path) != "":
+		res, err = ocr.Recognize(ctx, strings.TrimSpace(*req.Path), ocrOpts)
+	default:
+		return summary.Input{}, opts, errors.New("screenshot input requires content (base64 image) or path")
+	}
+	if err != nil {
+		return summary.Input{}, opts, err
+	}
+	in := summary.Input{Kind: "screenshot", Text: res.Text, OCR: res}
+	if req.Title != nil && strings.TrimSpace(*req.Title) != "" {
+		t := strings.TrimSpace(*req.Title)
+		in.Title = &t
+	}
+	return in, opts, nil
+}
+
+// decodeImageBase64 解码 base64 图片，兼容 data URL 前缀与无填充编码。
+func decodeImageBase64(raw string) ([]byte, error) {
+	s := strings.TrimSpace(raw)
+	if strings.HasPrefix(s, "data:") {
+		if idx := strings.Index(s, ","); idx >= 0 {
+			s = s[idx+1:]
+		}
+	}
+	s = strings.Map(func(r rune) rune {
+		switch r {
+		case ' ', '\n', '\r', '\t':
+			return -1
+		}
+		return r
+	}, s)
+	if s == "" {
+		return nil, errors.New("image content is empty")
+	}
+	data, err := base64.StdEncoding.DecodeString(s)
+	if err == nil {
+		return data, nil
+	}
+	data, rawErr := base64.RawStdEncoding.DecodeString(s)
+	if rawErr != nil {
+		return nil, fmt.Errorf("invalid base64 image content: %w", err)
+	}
+	return data, nil
+}
+
 func requestOptions(o *RequestOptions) summary.Options {
 	opts := summary.DefaultOptions()
 	if o == nil {
@@ -287,6 +371,9 @@ func requestOptions(o *RequestOptions) summary.Options {
 	}
 	if o.ChunkSize != nil && *o.ChunkSize > 0 {
 		opts.ChunkSize = *o.ChunkSize
+	}
+	if len(o.OCRLanguages) > 0 {
+		opts.OCRLanguages = append([]string(nil), o.OCRLanguages...)
 	}
 	return opts
 }
@@ -349,7 +436,7 @@ func toInput(req Request) (summary.Input, summary.Options, error) {
 		return summary.Input{Kind: "html", Text: extracted.Text, Title: title}, opts, nil
 
 	case "screenshot":
-		return summary.Input{}, opts, errors.New("unsupported input: screenshot OCR is not available in the Go server yet")
+		return summary.Input{}, opts, errors.New("screenshot input requires OCR; handled by toInputContext")
 	case "video":
 		return summary.Input{}, opts, errors.New("video input requires transcription; handled by toInputContext")
 	case "":

@@ -23,6 +23,8 @@ type Options struct {
 	IncludeTimestamps bool
 	// ChunkSize 单次送给模型的字符上限；超出则分块 map-reduce。
 	ChunkSize int
+	// OCRLanguages 是图片 OCR 的识别语言；空则用默认（zh-Hans, zh-Hant, en-US）。
+	OCRLanguages []string
 }
 
 // DefaultOptions 返回默认选项。
@@ -54,7 +56,21 @@ type ImageRef struct {
 	Kind    string `json:"kind"`
 }
 
-// Transcript 是视频/音频转录结果（当前未实现）。
+// OCRLine 是 OCR 识别出的一行文字。
+// Confidence 为 Vision 给出的置信度（0..1），仅作参考；未启用置信度过滤。
+type OCRLine struct {
+	Text       string  `json:"text"`
+	Confidence float64 `json:"confidence,omitempty"`
+}
+
+// OCRResult 是图片 OCR 结果：完整文本、逐行明细与实际使用的识别语言。
+type OCRResult struct {
+	Text      string    `json:"text"`
+	Lines     []OCRLine `json:"lines"`
+	Languages []string  `json:"languages,omitempty"`
+}
+
+// Transcript 是视频/音频转录结果。
 type Transcript struct {
 	Text     string          `json:"text"`
 	Segments []TranscriptSeg `json:"segments"`
@@ -98,6 +114,7 @@ type Summary struct {
 	Sections   []Section     `json:"sections"`
 	Images     []ImageRef    `json:"images"`
 	Transcript *Transcript   `json:"transcript,omitempty"`
+	OCR        *OCRResult    `json:"ocr,omitempty"`
 	Provenance Provenance    `json:"provenance"`
 	Usage      *UsageSummary `json:"usage,omitempty"`
 }

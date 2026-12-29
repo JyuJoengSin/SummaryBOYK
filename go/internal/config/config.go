@@ -80,11 +80,13 @@ type Config struct {
 }
 
 // FileConfig 对应 ~/.config/summaryboyk/config.json 的结构。
+// Features 是启用的可选功能名（ocr / video-audio），由 setup / install 写入。
 type FileConfig struct {
-	Provider string `json:"provider,omitempty"`
-	APIKey   string `json:"apiKey,omitempty"`
-	BaseURL  string `json:"baseURL,omitempty"`
-	Model    string `json:"model,omitempty"`
+	Provider string   `json:"provider,omitempty"`
+	APIKey   string   `json:"apiKey,omitempty"`
+	BaseURL  string   `json:"baseURL,omitempty"`
+	Model    string   `json:"model,omitempty"`
+	Features []string `json:"features,omitempty"`
 }
 
 // DefaultConfigPath 返回配置文件路径（可用 SUMMARYBOYK_CONFIG 覆盖）。

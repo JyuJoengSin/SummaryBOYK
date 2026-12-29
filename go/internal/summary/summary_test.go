@@ -390,3 +390,32 @@ func TestSummarizerVideoExtractsTimestamps(t *testing.T) {
 		t.Fatalf("transcript/provenance not set: %+v", sum.Provenance)
 	}
 }
+
+func TestSummarizerOCRProvenanceAndPrompt(t *testing.T) {
+	ocr := &OCRResult{Text: "第一行识别文字\n第二行识别文字", Lines: []OCRLine{{Text: "第一行识别文字", Confidence: 0.98}, {Text: "第二行识别文字"}}}
+	s := New(llm.MockProvider{})
+	sum, err := s.Summarize(context.Background(), Input{Kind: "screenshot", Text: ocr.Text, OCR: ocr}, DefaultOptions())
+	if err != nil {
+		t.Fatalf("Summarize: %v", err)
+	}
+	if sum.OCR == nil || sum.OCR.Text != ocr.Text {
+		t.Fatalf("ocr not preserved: %+v", sum.OCR)
+	}
+	if !sum.Provenance.HadOCR || sum.Provenance.InputKind != "screenshot" {
+		t.Fatalf("provenance = %+v", sum.Provenance)
+	}
+}
+
+func TestPromptMentionsOCRRule(t *testing.T) {
+	withOCR := System(SystemPromptInput{Style: StyleCondensed, Language: "zh-Hans", Brief: true, OCR: true})
+	withoutOCR := System(SystemPromptInput{Style: StyleCondensed, Language: "zh-Hans", Brief: true})
+	if !strings.Contains(withOCR, "OCR 规则") {
+		t.Fatal("OCR prompt missing OCR rule")
+	}
+	if strings.Contains(withoutOCR, "OCR 规则") {
+		t.Fatal("non-OCR prompt should not contain OCR rule")
+	}
+	if !strings.Contains(withOCR, "断行") {
+		t.Fatal("OCR prompt missing line-break guidance")
+	}
+}

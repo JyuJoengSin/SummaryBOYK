@@ -20,9 +20,11 @@ go/                               Go 核心（module summaryboyk，Go 1.24）
   internal/summary                 提示词、分块、两轮提纯、后处理去重、JSON 解析、视角修正
   internal/markdown                Summary → Markdown 渲染
   internal/httpapi                 GET /health、POST /summarize、POST /export（CORS）
+  internal/ocr                     图片 OCR：macOS 系统 Vision 框架（cgo，本机处理，无外部二进制）
   internal/transcribe              视频/音频转录：ffmpeg 抽音频 + whisper-cli（whisper.cpp）
+  internal/features                可选功能（ocr / video-audio）的依赖探测与安装引导
   internal/service                 macOS LaunchAgent 常驻服务：install / uninstall / status
-  internal/setup                   huh 交互式配置向导（provider / API key / 验证 / 安装）
+  internal/setup                   huh 交互式配置向导（provider / API key / 验证 / 功能选择 / 安装）
   internal/batch                   批量调度：链接抽取、并发抓取+总结、汇总
   internal/tui                     bubbletea TUI（列表、全文、导出、费用）
 userscripts/                      Safari Userscripts 入口（quoid/userscripts）
@@ -36,6 +38,50 @@ userscripts/                      Safari Userscripts 入口（quoid/userscripts�
 旧 Swift 实现已移除：项目已完全切换为 Go 核心 + Safari Userscripts。
 
 The old Swift implementation has been removed: the project is fully on the Go core + Safari Userscripts.
+
+## 平台声明 / Platform Notes（macOS 原生 / macOS-native）
+
+中文：
+**本项目面向 macOS 原生（Apple 平台）。** 核心是单个 Go 二进制，在 macOS 上优先使用 Apple 专属软硬件能力：
+
+- **系统常驻服务**：LaunchAgent（`install` / `uninstall` / `status`，`launchctl` + plist，见 `internal/service`）。
+- **图片 OCR**：macOS 系统 **Vision 框架**（`VNRecognizeTextRequest`，经 cgo 直连，零外部二进制、零模型下载，见 `internal/ocr`）。
+- **浏览器入口**：Safari Userscripts（[quoid/userscripts](https://github.com/quoid/userscripts)），入口保持最简（总结本页 / 总结选区 / 保存 Markdown）；OCR、视频转录等复杂任务在终端完成。
+- **视频/音频转录**：`ffmpeg` + `whisper-cli`（whisper.cpp）+ GGML 模型；本身跨平台，但 `setup` 的安装引导默认调用 `brew`。
+
+**其他系统（Linux / Windows）**：Go 代码可以交叉编译（`CGO_ENABLED=0` 时 `internal/ocr` 编译为桩实现，返回 `ErrUnsupported`），
+但以下 macOS 专属能力**不内置替代实现**，请按下表自行适配或交给 coding agent：
+
+| 能力 | macOS（本项目内置） | 其他系统开源替代 |
+| --- | --- | --- |
+| 图片 OCR | 系统 Vision 框架（`internal/ocr`） | [Tesseract OCR](https://github.com/tesseract-ocr/tesseract)（`brew install tesseract` / `apt install tesseract-ocr`）、[PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR)、[RapidOCR](https://github.com/RapidAI/RapidOCR)；也可调用 [mac-ocr](https://github.com/privatenumber/mac-ocr) 这类 Vision CLI（仅 macOS） |
+| 常驻服务 | LaunchAgent（`internal/service`） | Linux：systemd user unit；Windows：任务计划程序或 [NSSM](https://nssm.cc/)；或直接前台运行 `summaryboyk serve` 交给进程管理器 |
+| 浏览器入口 | Safari Userscripts | [Tampermonkey](https://www.tampermonkey.net/) / [Violentmonkey](https://violentmonkey.github.io/) 加载 `userscripts/summaryboyk.user.js`（需检查 GM 跨域行为与端口） |
+| 视频转录依赖 | `brew install ffmpeg whisper-cpp` | `apt` / `dnf` / `winget` / `scoop` 安装 ffmpeg 与 whisper.cpp；模型下载 `transcribe.EnsureModel` 跨平台可用 |
+
+**给 agent 的说明**：如果要在非 macOS 上运行本项目，请让 agent 读取本节，安装对应的开源依赖并在 `internal/ocr`（或新增 `ocr_<os>.go`）、
+`internal/service` 等平台适配层做替换；不要等待上游内置回退实现。macOS 上则以本项目内置实现为准。
+
+English:
+**This project is built for macOS (Apple platform) first.** The core is a single Go binary; on macOS it uses Apple-only capabilities where they fit best:
+
+- **Background service**: LaunchAgent (`install` / `uninstall` / `status`, `launchctl` + plist, see `internal/service`).
+- **Image OCR**: macOS system **Vision framework** (`VNRecognizeTextRequest` via cgo — no external binary, no model download, see `internal/ocr`).
+- **Browser entry**: Safari Userscripts ([quoid/userscripts](https://github.com/quoid/userscripts)); the userscript stays minimal (summarize page / selection / save Markdown); OCR, video transcription and other heavy tasks live in the terminal.
+- **Video/audio transcription**: `ffmpeg` + `whisper-cli` (whisper.cpp) + a GGML model — portable, but `setup`'s install hints call `brew` by default.
+
+**Other systems (Linux / Windows)**: the Go code cross-compiles (`CGO_ENABLED=0` compiles `internal/ocr` as a stub returning `ErrUnsupported`),
+but the macOS-only pieces below have **no built-in fallback** — adapt them yourself or let a coding agent do it:
+
+| Capability | macOS (built in) | Open-source alternative elsewhere |
+| --- | --- | --- |
+| Image OCR | System Vision framework (`internal/ocr`) | [Tesseract OCR](https://github.com/tesseract-ocr/tesseract), [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR), [RapidOCR](https://github.com/RapidAI/RapidOCR); or call a Vision CLI like [mac-ocr](https://github.com/privatenumber/mac-ocr) (macOS only) |
+| Background service | LaunchAgent (`internal/service`) | Linux: systemd user unit; Windows: Task Scheduler or [NSSM](https://nssm.cc/); or run `summaryboyk serve` under a process manager |
+| Browser entry | Safari Userscripts | [Tampermonkey](https://www.tampermonkey.net/) / [Violentmonkey](https://violentmonkey.github.io/) loading `userscripts/summaryboyk.user.js` (check GM cross-origin behavior and port) |
+| Transcription deps | `brew install ffmpeg whisper-cpp` | `apt` / `dnf` / `winget` / `scoop` for ffmpeg and whisper.cpp; `transcribe.EnsureModel` model download works cross-platform |
+
+**Note for agents**: to run this on non-macOS, have the coding agent read this section, install the open-source dependencies above, and replace the platform
+adapter layer (`internal/ocr`, or a new `ocr_<os>.go`; `internal/service`, etc.). Do not wait for upstream fallbacks; on macOS use the built-in implementations.
 
 ## 快速开始 / Quick Start
 
@@ -51,18 +97,24 @@ go build -o summaryboyk ./cmd/summaryboyk
 
 中文：
 `summaryboyk setup` 在终端中依次：选提供方（DeepSeek 预选 / OpenAI 兼容）→ 输入 API key（掩码不回显，留空回车可保留已有 key）→
-用 `GET /models` 验证（不消耗额度；失败可重试）→ 写入 `~/.config/summaryboyk/config.json`（目录 0700、文件 0600）→
-询问是否安装为 LaunchAgent 常驻服务。共 3 次回车即可完成首次配置；`Ctrl+C` 可随时取消。
-选项：`--provider` 跳过选提供方、`--no-verify` 跳过验证、`--no-install` 不问安装、`--host` / `--port`。
+用 `GET /models` 验证（不消耗额度；失败可重试）→ 多选可选功能（**OCR 图片识别** / **视频提取音频（转录）**，选项旁显示依赖状态，
+缺失时询问是否现在安装：`brew install ffmpeg whisper-cpp` 并下载校验约 574MB 的 whisper 模型）→
+写入 `~/.config/summaryboyk/config.json`（目录 0700、文件 0600，含 `features` 数组）→
+询问是否安装为 LaunchAgent 常驻服务。`Ctrl+C` 可随时取消。
+选项：`--provider` 跳过选提供方、`--features ocr,video-audio` 跳过功能多选（逗号分隔，可为空串表示不启用）、
+`--no-verify` 跳过验证、`--no-install` 不问安装、`--host` / `--port`。
 非交互终端（管道、脚本）会直接报错退出，请改用环境变量或配置文件。
 
 English:
 `summaryboyk setup` walks through, in the terminal: pick a provider (DeepSeek preselected / OpenAI-compatible) →
 enter the API key (masked, no echo; press Enter to keep an existing key) → verify with `GET /models` (free; retry on failure) →
-write `~/.config/summaryboyk/config.json` (dir 0700, file 0600) → ask whether to install the LaunchAgent.
-Three Enter presses finish a first-time setup; `Ctrl+C` cancels at any point.
-Options: `--provider` skips provider selection, `--no-verify` skips verification, `--no-install` skips the install question,
-`--host` / `--port`. In a non-TTY (pipes, scripts) it exits with an error; use env vars or a config file instead.
+multi-select optional features (**OCR image recognition** / **video audio extraction (transcription)**; each option shows its
+dependency status, and missing dependencies offer to install now: `brew install ffmpeg whisper-cpp` plus a verified ~574MB
+whisper model download) → write `~/.config/summaryboyk/config.json` (dir 0700, file 0600, with a `features` array) →
+ask whether to install the LaunchAgent. `Ctrl+C` cancels at any point.
+Options: `--provider` skips provider selection, `--features ocr,video-audio` skips feature selection (comma-separated, empty
+string disables all), `--no-verify` skips verification, `--no-install` skips the install question, `--host` / `--port`.
+In a non-TTY (pipes, scripts) it exits with an error; use env vars or a config file instead.
 
 ### 常驻服务 / Background Service（`install` / `uninstall` / `status`）
 
@@ -226,8 +278,36 @@ DeepSeek official pricing (CNY per million tokens, from https://api-docs.deepsee
 ```
 
 `summarize` 选项 / options：`--provider` `--style condensed|outline` `--language` `--text`
-`--file`（`.html/.htm` 自动按 HTML 提取；视频/音频自动转录 / auto-extracted as HTML, video/audio auto-transcribed）`--html` `--url` `--base-url`
+`--file`（`.html/.htm` 自动按 HTML 提取；图片自动 OCR；视频/音频自动转录 / auto-extracted as HTML, images auto-OCR'd, video/audio auto-transcribed）
+`--ocr-languages` `--ocr-fast` `--html` `--url` `--base-url`
 `--format json|markdown` `--out` `--chunk-size`。
+
+### 图片 OCR / Image OCR
+
+中文：图片输入（PNG / JPEG / HEIC / TIFF / BMP / WebP / GIF）在本机用 macOS 系统 **Vision 框架**（`VNRecognizeTextRequest`）识别文字，
+通过 cgo 直接调用，无需安装外部二进制、无需下载模型、不上传云端。识别结果进入文本总结管线。
+输出 `Summary.ocr` 包含 `text`、逐行 `lines[].text/confidence` 与实际 `languages`；`provenance.hadOCR = true`。
+提示词附加 OCR 规则：合并 OCR 断行、修正明显形近字、忽略界面噪声、不臆造不确定字词。
+
+- 识别语言：默认 `zh-Hans,zh-Hant,en-US`（不依赖自动语言检测：混合排版下自动检测容易误判）；
+  `--ocr-languages zh-Hans,en-US` 或环境变量 `SUMMARYBOYK_OCR_LANGUAGES` 覆盖
+- CLI：`summaryboyk summarize --provider deepseek --file screenshot.png --format markdown`
+- HTTP：`POST /summarize {"kind":"screenshot","path":"/abs/path/shot.png"}` 或 `{"kind":"screenshot","content":"<base64 图片>"}`
+  （`content` 兼容 `data:image/png;base64,...` 前缀；`options.ocrLanguages` / `options.ocrFast` 可选）
+- 仅支持 macOS 且需 cgo 构建；非 macOS 或 `CGO_ENABLED=0` 时返回 `ErrUnsupported`（OCR 仅支持 macOS）
+
+English: image input (PNG / JPEG / HEIC / TIFF / BMP / WebP / GIF) is recognized locally with Apple's **Vision framework**
+(`VNRecognizeTextRequest`) via cgo — no external binary, no model download, nothing uploaded. The recognized text feeds the
+existing text summarization pipeline. `Summary.ocr` carries `text`, per-line `lines[].text/confidence` and the actual `languages`;
+`provenance.hadOCR = true`. The prompt adds an OCR rule: merge OCR line breaks, fix obvious look-alike character errors, ignore UI
+noise, and never invent uncertain words.
+
+- Languages: default `zh-Hans,zh-Hant,en-US` (no auto language detection: it misreads mixed layouts);
+  override with `--ocr-languages zh-Hans,en-US` or `SUMMARYBOYK_OCR_LANGUAGES`
+- CLI: `summaryboyk summarize --provider deepseek --file screenshot.png --format markdown`
+- HTTP: `POST /summarize {"kind":"screenshot","path":"/abs/path/shot.png"}` or `{"kind":"screenshot","content":"<base64>"}`
+  (`content` accepts a `data:image/png;base64,...` prefix; `options.ocrLanguages` / `options.ocrFast` optional)
+- macOS + cgo only; non-macOS or `CGO_ENABLED=0` builds return `ErrUnsupported`
 
 ### 视频与音频 / Video & Audio
 
@@ -245,6 +325,8 @@ curl -L -o "$HOME/Library/Application Support/summaryboyk/models/ggml-large-v3-t
 ```
 
 - 模型路径：`SUMMARYBOYK_WHISPER_MODEL` > 默认 `~/Library/Application Support/summaryboyk/models/ggml-large-v3-turbo-q5_0.bin`
+- 模型下载：`transcribe.EnsureModel` 下载时先写 `.part` 临时文件，SHA-256 校验通过后再原子重命名（不做断点续传）；`SUMMARYBOYK_WHISPER_MODEL_URL` 可覆盖下载地址；
+  `setup` 向导选中「视频提取音频」时自动调用
 - 语言：`whisper-cli -l auto` 自动检测；`--language zh-Hans` 仍控制摘要输出语言
 - `options.includeTimestamps`（默认 true）：转录文本按 30 秒窗口分段加 `[mm:ss]`，提示词要求要点引用时间戳，后处理把开头的 `[mm:ss]` 拆为 `keyPoints[].timestamp`（秒）
 - CLI：`summaryboyk summarize --provider deepseek --file video.mp4 --format markdown`
@@ -284,8 +366,10 @@ curl -X POST http://127.0.0.1:8787/export \
 ```
 
 - `GET /health` → `{"status":"ok"}`
-- `POST /summarize`：`kind` 支持 `text` / `html` / `video`（`screenshot` 返回 422）；`video` 需带 `path`；可选 `title`；`options` 缺失字段回退默认值；旧字段 `keepImages` 被忽略
-  / `kind` supports `text` / `html` / `video` (`screenshot` returns 422); `video` requires `path`; optional `title`; missing `options` fall back to defaults; legacy `keepImages` is ignored
+- `POST /summarize`：`kind` 支持 `text` / `html` / `video` / `screenshot`；`video` 需带 `path`；`screenshot` 需带 `path` 或 `content`（base64 图片）；
+  `options.ocrLanguages` / `options.ocrFast` 控制 OCR；可选 `title`；`options` 缺失字段回退默认值；旧字段 `keepImages` 被忽略
+  / `kind` supports `text` / `html` / `video` / `screenshot`; `video` requires `path`; `screenshot` requires `path` or `content` (base64 image);
+  `options.ocrLanguages` / `options.ocrFast` control OCR; optional `title`; missing `options` fall back to defaults; legacy `keepImages` is ignored
 - `POST /export`：把 Markdown 写入 `~/Downloads/SummaryBOYK`，返回 `{"path": ...}`
   / writes Markdown into `~/Downloads/SummaryBOYK` and returns `{"path": ...}`
 - `OPTIONS *`：204 + CORS 头；**只对 `safari-web-extension://` 来源回显 `Allow-Origin`**（附 `Vary: Origin`），其他 `Origin` 一律 403
@@ -297,7 +381,7 @@ curl -X POST http://127.0.0.1:8787/export \
 
 ### 输出 / Output
 
-`Summary` JSON：`title`, `abstract`, `keyPoints`, `sections`, `images`（恒为空数组，不解析图片 / always an empty array, images are not parsed）, `transcript`, `provenance`, `usage`。
+`Summary` JSON：`title`, `abstract`, `keyPoints`, `sections`, `images`（恒为空数组，不解析图片 / always an empty array, images are not parsed）, `transcript`, `ocr`, `provenance`, `usage`。
 `usage` 含 / contains `calls`, `promptTokens`, `completionTokens`, `cacheHitTokens`, `cacheMissTokens`, `totalTokens`, `costCNY`, `pricingNote`。
 
 ## 安全 / Security
@@ -330,9 +414,11 @@ English (BYOK: your own key; everything below is verifiable in this repo)
 
 ## 已验证 / Verified
 
-- `go vet ./...`、`gofmt -l .`、`go build` 通过；`go test ./... -count=1` **103 项全部通过**
-  （summary 23、httpapi 16、config 10、transcribe 10、llm 8、service 7、setup 7、tui 6、extract 5、batch 4、markdown 4、pricing 2、lang 1）
-  / all 103 tests pass across 13 packages
+- `go vet ./...`、`gofmt -l .`、`go build` 通过；`go test ./... -count=1` **129 项全部通过**
+  （summary 25、httpapi 19、transcribe 15、setup 11、config 10、llm 8、service 7、ocr 6、features 6、tui 6、extract 5、batch 4、markdown 4、pricing 2、lang 1）
+  / all 129 tests pass across 15 packages
+- OCR（本机实测）：系统 Vision 识别中英混合截图（约 0.3 秒/图），CLI `--file` 与 HTTP `POST /summarize {"kind":"screenshot"}` 均返回 `ocr.text`、`hadOCR=true`
+  / OCR (verified locally): system Vision recognizes mixed Chinese/English screenshots (~0.3 s/image); both CLI `--file` and HTTP `POST /summarize {"kind":"screenshot"}` return `ocr.text` with `hadOCR=true`
 - 真实 DeepSeek（deepseek-flash，思考关闭） / real DeepSeek (deepseek-flash, thinking disabled):
   - 维基「人工智能」4500 字 → 1697 字（37.7%），6 条 keyPoints、3 节，2 次调用、9437 tokens、¥0.01127
     / Wikipedia "人工智能" 4500 chars → 1697 chars (37.7%), 6 keyPoints, 3 sections, 2 calls, 9437 tokens, ¥0.01127
@@ -352,13 +438,13 @@ English (BYOK: your own key; everything below is verifiable in this repo)
   / Safari Userscript: enabled manually and verified end-to-end on a real Zhihu page (SSR extraction + `POST /summarize` + panel + `POST /export` writing `~/Downloads/SummaryBOYK/信息时代豪华车品牌：以谦卑致豪华.md`)
 - 常驻服务（本机实测）：`install` → launchd 拉起、`status` 四项正常、真实 DeepSeek 调用成功（1 次调用 814 tokens）；`kill -9` 后 launchd 自动重启新 PID；`uninstall` 清理干净且保留日志；重复 `install` 幂等且保留配置
   / background service (verified locally): `install` → launched by launchd, `status` reports all four checks, real DeepSeek call succeeds (1 call, 814 tokens); after `kill -9` launchd restarts it with a new PID; `uninstall` cleans up while keeping logs; repeat `install` is idempotent and keeps config
-- `setup` 向导（pty 实测）：提供方选择 → 掩码输入（屏幕显示 `***`，明文不出现）→ 配置写入 0600、provider/key 正确 → 校验失败 401 时提示重试确认
-  / `setup` wizard (pty-tested): provider selection → masked input (`***` on screen, plaintext never shown) → config saved 0600 with correct provider/key → failed 401 verification triggers a retry prompt
+- `setup` 向导（pty 实测）：提供方选择 → 掩码输入（屏幕显示 `***`，明文不出现）→ 功能多选（OCR / 视频提取音频，显示依赖状态）→ 配置写入 0600、provider/key/features 正确 → 校验失败 401 时提示重试确认
+  / `setup` wizard (pty-tested): provider selection → masked input (`***` on screen, plaintext never shown) → feature multi-select (OCR / video-audio with dependency status) → config saved 0600 with correct provider/key/features → failed 401 verification triggers a retry prompt
 
 ## 未实现 / 后续 / Not Implemented / Roadmap
 
-- 截图 OCR：Go 侧未实现（Swift 版曾用 Vision；如需可引入 tesseract 或可选 Swift helper，macOS 上推荐 Vision）
-  / screenshot OCR: not implemented on the Go side (the Swift version used Vision; recommend Vision on macOS)
+- OCR 仅支持 macOS（系统 Vision 框架，cgo 构建）；非 macOS 返回 `ErrUnsupported`，暂无 tesseract 等跨平台回退
+  / OCR is macOS-only (system Vision framework, cgo build); non-macOS returns `ErrUnsupported`, no cross-platform fallback yet
 - 视频画面信息：当前只转录音频流，不看关键帧；关键帧 + 时间戳合并待设计
   / video visuals: only the audio stream is transcribed today; keyframes + timestamp merging yet to be designed
 - 费用为估算：按 API 返回的 usage 与价目表计算；节假日未识别；不包含其他计费项

@@ -22,9 +22,11 @@ import (
 	"summaryboyk/internal/batch"
 	"summaryboyk/internal/config"
 	"summaryboyk/internal/extract"
+	"summaryboyk/internal/features"
 	"summaryboyk/internal/httpapi"
 	"summaryboyk/internal/llm"
 	"summaryboyk/internal/markdown"
+	"summaryboyk/internal/ocr"
 	"summaryboyk/internal/service"
 	"summaryboyk/internal/setup"
 	"summaryboyk/internal/summary"
@@ -128,6 +130,7 @@ func runSummarize(args []string) error {
 	var providerName, text, filePath, lang, pageURL, htmlText, baseURL, format, outPath string
 	style := string(summary.StyleCondensed)
 	format = "json"
+	ocrFast := false
 
 	value := func(i *int, name string) (string, error) {
 		if *i+1 >= len(args) {
@@ -155,6 +158,13 @@ func runSummarize(args []string) error {
 		case "--file":
 			v, err = value(&i, "--file")
 			filePath = v
+		case "--ocr-languages":
+			v, err = value(&i, "--ocr-languages")
+			if err == nil {
+				opts.OCRLanguages = ocr.ParseLanguages(v)
+			}
+		case "--ocr-fast":
+			ocrFast = true
 		case "--html":
 			v, err = value(&i, "--html")
 			htmlText = v
@@ -198,12 +208,13 @@ func runSummarize(args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
 	defer cancel()
 
-	// 输入归一化：text / html / url / video 四选一。
+	// 输入归一化：text / html / url / image / video 五选一。
 	var (
 		kind       = "text"
 		title      *string
 		sourceURL  string
 		transcript *summary.Transcript
+		ocrResult  *summary.OCRResult
 	)
 	switch {
 	case pageURL != "":
@@ -218,6 +229,18 @@ func runSummarize(args []string) error {
 			t := extracted.Title
 			title = &t
 		}
+	case filePath != "" && isImageFile(filePath):
+		if _, err := os.Stat(filePath); err != nil {
+			return err
+		}
+		res, err := ocr.Recognize(ctx, filePath, ocr.Options{Languages: opts.OCRLanguages, Fast: ocrFast})
+		if err != nil {
+			return err
+		}
+		ocrResult = res
+		text = res.Text
+		kind = "screenshot"
+		sourceURL = filePath
 	case filePath != "" && isVideoFile(filePath):
 		if _, err := os.Stat(filePath); err != nil {
 			return err
@@ -275,7 +298,7 @@ func runSummarize(args []string) error {
 		return err
 	}
 	s := summary.New(provider)
-	result, err := s.Summarize(ctx, summary.Input{Kind: kind, Text: text, Title: title, Transcript: transcript}, opts)
+	result, err := s.Summarize(ctx, summary.Input{Kind: kind, Text: text, Title: title, Transcript: transcript, OCR: ocrResult}, opts)
 	if err != nil {
 		return err
 	}
@@ -313,6 +336,17 @@ func runSummarize(args []string) error {
 func isHTMLFile(path string) bool {
 	lower := strings.ToLower(path)
 	return strings.HasSuffix(lower, ".html") || strings.HasSuffix(lower, ".htm") || strings.HasSuffix(lower, ".xhtml")
+}
+
+// isImageFile 判断路径是否是需要 OCR 的图片文件（交给系统 Vision 框架）。
+func isImageFile(path string) bool {
+	lower := strings.ToLower(path)
+	for _, ext := range []string{".png", ".jpg", ".jpeg", ".heic", ".heif", ".tif", ".tiff", ".bmp", ".webp", ".gif"} {
+		if strings.HasSuffix(lower, ext) {
+			return true
+		}
+	}
+	return false
 }
 
 // isVideoFile 判断路径是否是需要转录的视频/音频文件（交给 ffmpeg + whisper-cli）。
@@ -581,7 +615,8 @@ func runBatchPlain(ctx context.Context, runner *batch.Runner, urls []string, eve
 func runInstall(args []string) error {
 	port := 8787
 	host := "127.0.0.1"
-	var providerName, apiKey string
+	var providerName, apiKey, featuresRaw string
+	featuresSet := false
 	value := func(i *int, name string) (string, error) {
 		if *i+1 >= len(args) {
 			return "", fmt.Errorf("missing value for %s", name)
@@ -616,6 +651,12 @@ func runInstall(args []string) error {
 			v, err = value(&i, "--api-key")
 			if err == nil {
 				apiKey = strings.TrimSpace(v)
+			}
+		case "--features":
+			v, err = value(&i, "--features")
+			if err == nil {
+				featuresRaw = v
+				featuresSet = true
 			}
 		default:
 			return fmt.Errorf("unknown option: %s", args[i])
@@ -659,6 +700,16 @@ func runInstall(args []string) error {
 		fileCfg.APIKey = apiKey
 		cfgDirty = true
 	}
+	if featuresSet {
+		picked, ferr := features.ParseList(featuresRaw)
+		if ferr != nil {
+			return ferr
+		}
+		if !sameStrings(fileCfg.Features, picked) {
+			fileCfg.Features = picked
+			cfgDirty = true
+		}
+	}
 
 	// 密钥引导：LaunchAgent 不继承当前 shell 的环境变量，
 	// 所以服务能读到的密钥只能来自配置文件或 codewhale auth。
@@ -674,11 +725,18 @@ func runInstall(args []string) error {
 			}
 			fmt.Printf("API key 来自当前环境，已写入 %s（0600）；LaunchAgent 不继承 shell 环境变量\n", cfgPath)
 		} else if setup.IsTerminal(os.Stdin.Fd()) {
-			w := &setup.Wizard{Verify: func(p, k string) error { return setup.VerifyKey(p, k, fileCfg.BaseURL) }, Out: os.Stderr}
+			w := &setup.Wizard{
+				Verify:         func(p, k string) error { return setup.VerifyKey(p, k, fileCfg.BaseURL) },
+				InstallFeature: func(ctx context.Context, name string) error { return features.Install(ctx, name, os.Stderr) },
+				Out:            os.Stderr,
+			}
 			res, werr := w.Run(setup.Options{
-				Provider:   provider,
-				ConfigPath: cfgPath,
-				File:       fileCfg,
+				Provider:    provider,
+				ConfigPath:  cfgPath,
+				File:        fileCfg,
+				AskFeatures: !featuresSet,
+				FeaturesSet: featuresSet,
+				Features:    fileCfg.Features,
 			})
 			if werr != nil {
 				if errors.Is(werr, setup.ErrCancelled) {
@@ -695,6 +753,12 @@ func runInstall(args []string) error {
 	if cfgDirty {
 		if err := config.Save(cfgPath, fileCfg); err != nil {
 			return err
+		}
+	}
+	// 命令行 / 配置里启用的功能：把缺失依赖提示出来（不自动安装，避免 install 隐藏长时间网络/brew 操作）。
+	for _, name := range fileCfg.Features {
+		if hint := features.InstallHint(name); hint != "" {
+			fmt.Fprintf(os.Stderr, "注意：功能 %s 依赖未就绪：\n%s\n  可运行 summaryboyk setup 或手动安装。\n", name, hint)
 		}
 	}
 
@@ -744,12 +808,13 @@ func installService(home, exe, provider, host string, port int) error {
 	return nil
 }
 
-// runSetup 运行交互式配置向导：选 provider → 输入/验证 API key → 保存配置 → 可选安装常驻服务。
+// runSetup 运行交互式配置向导：选 provider → 输入/验证 API key → 选择可选功能（OCR / 视频提取音频）→ 保存配置 → 可选安装常驻服务。
 func runSetup(args []string) error {
 	port := 8787
 	host := "127.0.0.1"
-	var providerName string
+	var providerName, featuresRaw string
 	noVerify, noInstall := false, false
+	featuresSet := false
 	value := func(i *int, name string) (string, error) {
 		if *i+1 >= len(args) {
 			return "", fmt.Errorf("missing value for %s", name)
@@ -784,6 +849,12 @@ func runSetup(args []string) error {
 			noVerify = true
 		case "--no-install":
 			noInstall = true
+		case "--features":
+			v, err = value(&i, "--features")
+			if err == nil {
+				featuresRaw = v
+				featuresSet = true
+			}
 		default:
 			return fmt.Errorf("unknown option: %s", args[i])
 		}
@@ -816,13 +887,27 @@ func runSetup(args []string) error {
 		return fmt.Errorf("unsupported provider: %s", provider)
 	}
 
-	w := &setup.Wizard{Verify: func(p, k string) error { return setup.VerifyKey(p, k, fileCfg.BaseURL) }, Out: os.Stdout}
+	w := &setup.Wizard{
+		Verify:         func(p, k string) error { return setup.VerifyKey(p, k, fileCfg.BaseURL) },
+		InstallFeature: func(ctx context.Context, name string) error { return features.Install(ctx, name, os.Stdout) },
+		Out:            os.Stdout,
+	}
+	var forcedFeatures []string
+	if featuresSet {
+		forcedFeatures, err = features.ParseList(featuresRaw)
+		if err != nil {
+			return err
+		}
+	}
 	res, err := w.Run(setup.Options{
 		Provider:    provider,
 		AskProvider: providerName == "",
 		ConfigPath:  cfgPath,
 		File:        fileCfg,
 		SkipVerify:  noVerify,
+		AskFeatures: !featuresSet,
+		FeaturesSet: featuresSet,
+		Features:    forcedFeatures,
 		AskInstall:  !noInstall,
 	})
 	if err != nil {
@@ -941,6 +1026,19 @@ func runStatus(args []string) error {
 	return nil
 }
 
+// sameStrings 比较两个字符串切片是否等长且逐项相等（nil 与空切片视为相等）。
+func sameStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // envWithoutAPIKeys 返回去掉所有密钥类环境变量的副本，
 // 用来模拟 LaunchAgent 启动时的环境（它不继承 shell 的 export）。
 func envWithoutAPIKeys(env map[string]string) map[string]string {
@@ -987,17 +1085,18 @@ func usage() {
 
 Commands:
   check       验证 API 配置（GET /models，不消耗生成额度）
-  summarize   总结文本、HTML 或 URL，输出 Summary JSON 或 Markdown
+  summarize   总结文本、HTML、URL、图片或视频/音频，输出 Summary JSON 或 Markdown
   serve       启动本地 HTTP 服务（默认 127.0.0.1:8787）
   batch       批量总结文件（或 stdin）里的链接：默认 TUI，--no-tui 纯文本
   install     安装为 macOS LaunchAgent 常驻服务（开机自启、崩溃重启）
-  setup       交互式配置向导（TUI：选 provider → 输 key → 验证 → 存配置 → 可选安装）
+  setup       交互式配置向导（TUI：选 provider → 输 key → 验证 → 选功能 → 存配置 → 可选安装）
   uninstall   停止并删除 LaunchAgent 与安装的二进制
   status      查看常驻服务的安装与健康状态
   help        显示帮助
 
 setup options:
   --provider deepseek|openai   直接指定 provider（跳过选择步骤）
+  --features LIST              可选功能逗号分隔：ocr,video-audio（跳过多选）
   --host ADDR                  监听地址（默认 127.0.0.1）
   --port N                     监听端口（默认 8787）
   --no-verify                  跳过 GET /models 验证
@@ -1006,8 +1105,13 @@ setup options:
 install options:
   --provider deepseek|openai   写入配置的 provider（默认沿用已有配置，否则 deepseek）
   --api-key KEY                写入配置的密钥（不建议留在 shell 历史里）
+  --features LIST              可选功能逗号分隔：ocr,video-audio
   --host ADDR                  监听地址（默认 127.0.0.1）
   --port N                     监听端口（默认 8787）
+
+可选功能（features）：
+  ocr             图片 OCR（macOS 系统 Vision 框架，本机处理）
+  video-audio     视频/音频提取音轨并转录（ffmpeg + whisper-cli + 模型）
 
 uninstall options:
   --purge-logs                 同时删除日志目录 ~/Library/Logs/summaryboyk
@@ -1039,7 +1143,9 @@ summarize options:
   --style condensed|outline
   --language zh-Hans|en|...
   --text "..."            直接传入文本
-  --file path             文本文件，.html/.htm（按 HTML 提取），或视频/音频（ffmpeg + whisper 转录）
+  --file path             文本文件，.html/.htm（按 HTML 提取），图片（OCR：PNG/JPG/HEIC 等），或视频/音频（ffmpeg + whisper 转录）
+  --ocr-languages LIST    图片 OCR 识别语言（逗号分隔，默认 zh-Hans,zh-Hant,en-US）
+  --ocr-fast              OCR 使用快速识别级别（更快，精度略低）
   --html "..."            传入 HTML 字符串
   --url URL               抓取网页并用 Readability 提取正文后总结
   --base-url URL          --html 的相对链接解析基准
@@ -1049,6 +1155,7 @@ summarize options:
 
 Environment:
   SUMMARYBOYK_API_KEY, SUMMARYBOYK_BASE_URL, SUMMARYBOYK_MODEL, SUMMARYBOYK_CONFIG,
-  SUMMARYBOYK_PROVIDER, SUMMARYBOYK_NO_CODEWHALE_AUTH
+  SUMMARYBOYK_PROVIDER, SUMMARYBOYK_NO_CODEWHALE_AUTH,
+  SUMMARYBOYK_OCR_LANGUAGES, SUMMARYBOYK_WHISPER_MODEL, SUMMARYBOYK_WHISPER_MODEL_URL
 `)
 }

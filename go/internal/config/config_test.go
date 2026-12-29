@@ -133,7 +133,7 @@ func TestSaveAndReadFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile: %v", err)
 	}
-	if got != want {
+	if got.Provider != want.Provider || got.APIKey != want.APIKey || got.Model != want.Model || got.BaseURL != want.BaseURL || len(got.Features) != 0 {
 		t.Errorf("ReadFile = %+v, want %+v", got, want)
 	}
 	// 覆盖写入应原子替换且保留 0600。
@@ -155,7 +155,7 @@ func TestReadFileMissingReturnsZero(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile missing: %v", err)
 	}
-	if got != (FileConfig{}) {
+	if got.Provider != "" || got.APIKey != "" || got.BaseURL != "" || got.Model != "" || len(got.Features) != 0 {
 		t.Errorf("expected zero config, got %+v", got)
 	}
 }

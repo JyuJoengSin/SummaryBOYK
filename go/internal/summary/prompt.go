@@ -20,6 +20,8 @@ type SystemPromptInput struct {
 	SourceLength int
 	// Timestamps 为 true 时正文每段带 [mm:ss] 时间戳，允许要点引用具体时刻。
 	Timestamps bool
+	// OCR 为 true 时正文来自图片 OCR，可能包含断行、错字与界面噪声。
+	OCR bool
 }
 
 // OutputBudget 返回输出总字数（abstract + keyPoints + sections，不含 title）的预算区间。
@@ -62,6 +64,13 @@ func System(in SystemPromptInput) string {
 	timestampsRule := ""
 	if in.Timestamps {
 		timestampsRule = "\n时间戳规则：输入是逐段带 [mm:ss] 时间戳的转录文本；凡涉及具体时刻的事件，在要点开头保留对应的 [mm:ss]。"
+	}
+
+	ocrRule := ""
+	if in.OCR {
+		ocrRule = "\nOCR 规则：输入是图片识别（OCR）出的文字，可能有断行、形近字误识、多余空格或界面噪声（按钮、导航、广告、水印）。" +
+			"请按语义合并断行、修正明显的形近字错误，忽略与正文无关的界面噪声；" +
+			"不确定的字词不要臆造，涉及数字、人名、机构名时以图中可辨认的写法为准。"
 	}
 
 	n := in.SourceLength
@@ -107,7 +116,7 @@ func System(in SystemPromptInput) string {
 - 只使用给定文本中的信息，禁止补充外部知识。
 %s
 %s
-%s%s
+%s%s%s
 
 输出必须是 JSON 对象，字段如下：
 {
@@ -116,7 +125,7 @@ func System(in SystemPromptInput) string {
   "keyPoints": ["要点"],
   "sections": [{"heading": "小节标题", "points": ["要点"]}]
 }
-只输出 JSON，不要其他文字。不涉及图片，不要输出图片字段。`, languageRule, styleRule, budgetRule, timestampsRule)
+只输出 JSON，不要其他文字。不涉及图片，不要输出图片字段。`, languageRule, styleRule, budgetRule, timestampsRule, ocrRule)
 }
 
 // RefineSystem 构造 Chain-of-Density 提纯提示词：找出初稿遗漏的实体，在相同字数内融合进去，并删掉空话。

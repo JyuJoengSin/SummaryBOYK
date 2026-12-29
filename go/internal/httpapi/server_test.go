@@ -2,7 +2,11 @@ package httpapi
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -283,4 +287,108 @@ func TestSummarizeTextWithTitle(t *testing.T) {
 	if out.Title != "外部标题" {
 		t.Fatalf("title = %q", out.Title)
 	}
+}
+
+func TestSummarizeScreenshotValidation(t *testing.T) {
+	h := newTestHandler()
+	cases := []string{
+		`{"kind":"screenshot"}`,
+		`{"kind":"screenshot","content":""}`,
+		`{"kind":"screenshot","content":"!!!not-base64!!!"}`,
+		`{"kind":"screenshot","path":"/nonexistent/image.png"}`,
+	}
+	for _, body := range cases {
+		rec := postJSON(t, h, "/summarize", body)
+		if rec.Code != http.StatusUnprocessableEntity {
+			t.Errorf("body %s: status = %d, want 422 (%s)", body, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestSummarizeScreenshotByPath(t *testing.T) {
+	path := writeOCRSamplePNG(t)
+	h := newTestHandler()
+	payload, _ := json.Marshal(map[string]any{"kind": "screenshot", "path": path})
+	rec := postJSON(t, h, "/summarize", string(payload))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		OCR        *struct{ Text string } `json:"ocr"`
+		Provenance struct {
+			InputKind string `json:"inputKind"`
+			HadOCR    bool   `json:"hadOCR"`
+		} `json:"provenance"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if out.OCR == nil || !strings.Contains(strings.ToUpper(out.OCR.Text), "HELLO") {
+		t.Fatalf("ocr = %+v", out.OCR)
+	}
+	if out.Provenance.InputKind != "screenshot" || !out.Provenance.HadOCR {
+		t.Fatalf("provenance = %+v", out.Provenance)
+	}
+}
+
+func TestSummarizeScreenshotBase64DataURL(t *testing.T) {
+	path := writeOCRSamplePNG(t)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := "data:image/png;base64," + base64.StdEncoding.EncodeToString(data)
+	h := newTestHandler()
+	payload, _ := json.Marshal(map[string]any{"kind": "screenshot", "content": content})
+	rec := postJSON(t, h, "/summarize", string(payload))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(strings.ToUpper(rec.Body.String()), "HELLO") {
+		t.Fatalf("response does not contain OCR text: %s", rec.Body.String())
+	}
+}
+
+// writeOCRSamplePNG 生成一张写着 HELLO 的 PNG，用于 OCR 测试（不依赖外部资源）。
+func writeOCRSamplePNG(t *testing.T) string {
+	t.Helper()
+	glyphs := map[rune][]string{
+		'H': {"10001", "10001", "10001", "11111", "10001", "10001", "10001"},
+		'E': {"11111", "10000", "10000", "11110", "10000", "10000", "11111"},
+		'L': {"10000", "10000", "10000", "10000", "10000", "10000", "11111"},
+		'O': {"01110", "10001", "10001", "10001", "10001", "10001", "01110"},
+	}
+	text := "HELLO"
+	scale := 16
+	cw, ch := 5*scale, 7*scale
+	img := image.NewGray(image.Rect(0, 0, len(text)*(cw+2*scale)+4*scale, ch+4*scale))
+	for i := range img.Pix {
+		img.Pix[i] = 255
+	}
+	for i, r := range text {
+		for row, bits := range glyphs[r] {
+			for col := 0; col < 5; col++ {
+				if bits[col] != '1' {
+					continue
+				}
+				for dy := 0; dy < scale; dy++ {
+					for dx := 0; dx < scale; dx++ {
+						x := 2*scale + i*(cw+2*scale) + col*scale + dx
+						y := 2*scale + row*scale + dy
+						img.SetGray(x, y, color.Gray{0})
+					}
+				}
+			}
+		}
+	}
+	path := filepath.Join(t.TempDir(), "hello.png")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := png.Encode(f, img); err != nil {
+		t.Fatal(err)
+	}
+	return path
 }
