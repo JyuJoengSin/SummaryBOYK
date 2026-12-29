@@ -20,6 +20,7 @@ go/                               Go 核心（module summaryboyk，Go 1.24）
   internal/summary                 提示词、分块、两轮提纯、后处理去重、JSON 解析、视角修正
   internal/markdown                Summary → Markdown 渲染
   internal/httpapi                 GET /health、POST /summarize、POST /export（CORS）
+  internal/transcribe              视频/音频转录：ffmpeg 抽音频 + whisper-cli（whisper.cpp）
   internal/service                 macOS LaunchAgent 常驻服务：install / uninstall / status
   internal/setup                   huh 交互式配置向导（provider / API key / 验证 / 安装）
   internal/batch                   批量调度：链接抽取、并发抓取+总结、汇总
@@ -225,8 +226,41 @@ DeepSeek official pricing (CNY per million tokens, from https://api-docs.deepsee
 ```
 
 `summarize` 选项 / options：`--provider` `--style condensed|outline` `--language` `--text`
-`--file`（`.html/.htm` 自动按 HTML 提取 / auto-extracted as HTML）`--html` `--url` `--base-url`
+`--file`（`.html/.htm` 自动按 HTML 提取；视频/音频自动转录 / auto-extracted as HTML, video/audio auto-transcribed）`--html` `--url` `--base-url`
 `--format json|markdown` `--out` `--chunk-size`。
+
+### 视频与音频 / Video & Audio
+
+中文：视频输入只处理音频流：`ffmpeg` 抽 16 kHz 单声道 wav → `whisper-cli`（whisper.cpp）转录 → 带 `[mm:ss]` 时间戳的文本 → 复用文本总结管线。
+输出 `Summary.transcript` 包含完整分段（`segments[].start/end/text`）与检测到的 `language`；`provenance.hadTranscript = true`。
+音频全程在本机处理，不上传云端；不分析画面（关键帧尚未实现）。
+
+依赖与安装引导（缺失时错误信息会直接给出）：
+
+```sh
+brew install ffmpeg whisper-cpp          # ffmpeg 抽音频，whisper-cli 转录
+# 下载模型（约 574MB，校验 shasum -a 256 = 394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2）：
+curl -L -o "$HOME/Library/Application Support/summaryboyk/models/ggml-large-v3-turbo-q5_0.bin" \
+  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin
+```
+
+- 模型路径：`SUMMARYBOYK_WHISPER_MODEL` > 默认 `~/Library/Application Support/summaryboyk/models/ggml-large-v3-turbo-q5_0.bin`
+- 语言：`whisper-cli -l auto` 自动检测；`--language zh-Hans` 仍控制摘要输出语言
+- `options.includeTimestamps`（默认 true）：转录文本按 30 秒窗口分段加 `[mm:ss]`，提示词要求要点引用时间戳，后处理把开头的 `[mm:ss]` 拆为 `keyPoints[].timestamp`（秒）
+- CLI：`summaryboyk summarize --provider deepseek --file video.mp4 --format markdown`
+- HTTP：`POST /summarize {"kind":"video","path":"/abs/path/video.mp4"}`
+
+English: video input processes the audio stream only: `ffmpeg` extracts 16 kHz mono wav → `whisper-cli` (whisper.cpp)
+transcribes → text with `[mm:ss]` timestamps → the existing text summarization pipeline.
+`Summary.transcript` carries the full segments (`segments[].start/end/text`) and detected `language`; `provenance.hadTranscript = true`.
+Audio never leaves the machine; visuals/keyframes are not analyzed yet.
+
+- Model resolution: `SUMMARYBOYK_WHISPER_MODEL` > default `~/Library/Application Support/summaryboyk/models/ggml-large-v3-turbo-q5_0.bin`
+- Language: `whisper-cli -l auto`; `--language zh-Hans` still controls the summary output language
+- `options.includeTimestamps` (default true): transcript is grouped into 30 s blocks prefixed with `[mm:ss]`; the prompt asks points to cite
+timestamps, and post-processing splits the leading `[mm:ss]` into `keyPoints[].timestamp` (seconds)
+- CLI: `summaryboyk summarize --provider deepseek --file video.mp4 --format markdown`
+- HTTP: `POST /summarize {"kind":"video","path":"/abs/path/video.mp4"}`
 
 `batch` 选项 / options：`--concurrency N`（默认 2 / default 2）
 `--export-dir DIR`（默认 `~/Downloads/SummaryBOYK` / default `~/Downloads/SummaryBOYK`）
@@ -250,8 +284,8 @@ curl -X POST http://127.0.0.1:8787/export \
 ```
 
 - `GET /health` → `{"status":"ok"}`
-- `POST /summarize`：`kind` 支持 `text` / `html`（`screenshot`、`video` 返回 422）；可选 `title`；`options` 缺失字段回退默认值；旧字段 `keepImages` 被忽略
-  / `kind` supports `text` / `html` (`screenshot`, `video` return 422); optional `title`; missing `options` fall back to defaults; legacy `keepImages` is ignored
+- `POST /summarize`：`kind` 支持 `text` / `html` / `video`（`screenshot` 返回 422）；`video` 需带 `path`；可选 `title`；`options` 缺失字段回退默认值；旧字段 `keepImages` 被忽略
+  / `kind` supports `text` / `html` / `video` (`screenshot` returns 422); `video` requires `path`; optional `title`; missing `options` fall back to defaults; legacy `keepImages` is ignored
 - `POST /export`：把 Markdown 写入 `~/Downloads/SummaryBOYK`，返回 `{"path": ...}`
   / writes Markdown into `~/Downloads/SummaryBOYK` and returns `{"path": ...}`
 - `OPTIONS *`：204 + CORS 头；**只对 `safari-web-extension://` 来源回显 `Allow-Origin`**（附 `Vary: Origin`），其他 `Origin` 一律 403
@@ -296,9 +330,9 @@ English (BYOK: your own key; everything below is verifiable in this repo)
 
 ## 已验证 / Verified
 
-- `go vet ./...`、`gofmt -l .`、`go build` 通过；`go test ./... -count=1` **90 项全部通过**
-  （summary 20、httpapi 16、config 10、llm 8、service 7、setup 7、tui 6、extract 5、batch 4、markdown 4、pricing 2、lang 1）
-  / all 90 tests pass across 12 packages
+- `go vet ./...`、`gofmt -l .`、`go build` 通过；`go test ./... -count=1` **103 项全部通过**
+  （summary 23、httpapi 16、config 10、transcribe 10、llm 8、service 7、setup 7、tui 6、extract 5、batch 4、markdown 4、pricing 2、lang 1）
+  / all 103 tests pass across 13 packages
 - 真实 DeepSeek（deepseek-flash，思考关闭） / real DeepSeek (deepseek-flash, thinking disabled):
   - 维基「人工智能」4500 字 → 1697 字（37.7%），6 条 keyPoints、3 节，2 次调用、9437 tokens、¥0.01127
     / Wikipedia "人工智能" 4500 chars → 1697 chars (37.7%), 6 keyPoints, 3 sections, 2 calls, 9437 tokens, ¥0.01127
@@ -323,10 +357,10 @@ English (BYOK: your own key; everything below is verifiable in this repo)
 
 ## 未实现 / 后续 / Not Implemented / Roadmap
 
-- 视频输入：`kind: video` 返回 `unsupportedInput`；计划 ffmpeg 抽音频 → 转录 → 复用文本管线 → 关键帧 + 时间戳合并
-  / video input: `kind: video` returns `unsupportedInput`; plan is ffmpeg audio extraction → transcription → reuse text pipeline → keyframes + timestamps
-- 截图 OCR：Go 侧未实现（Swift 版曾用 Vision；如需可引入 tesseract 或可选 Swift helper）
-  / screenshot OCR: not implemented on the Go side (the Swift version used Vision; tesseract or an optional Swift helper if needed)
+- 截图 OCR：Go 侧未实现（Swift 版曾用 Vision；如需可引入 tesseract 或可选 Swift helper，macOS 上推荐 Vision）
+  / screenshot OCR: not implemented on the Go side (the Swift version used Vision; recommend Vision on macOS)
+- 视频画面信息：当前只转录音频流，不看关键帧；关键帧 + 时间戳合并待设计
+  / video visuals: only the audio stream is transcribed today; keyframes + timestamp merging yet to be designed
 - 费用为估算：按 API 返回的 usage 与价目表计算；节假日未识别；不包含其他计费项
   / costs are estimates from API-reported usage and the price table; public holidays not handled; other billing items not included
 - 提示词后处理只能拦截字面包含的重复，措辞不同的语义复述仍需提示词约束

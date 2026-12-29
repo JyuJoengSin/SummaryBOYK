@@ -30,6 +30,8 @@ type Input struct {
 	Text string
 	// Title 是可选的已知标题（例如 HTML <title>）。
 	Title *string
+	// Transcript 是视频/音频转录结果；非空时原样写入输出并标记 hadTranscript。
+	Transcript *Transcript
 }
 
 // Summarize 执行总结。流程参考 Chain-of-Density（arXiv:2309.04269）：
@@ -62,6 +64,7 @@ func (s *Summarizer) Summarize(ctx context.Context, in Input, opts Options) (Sum
 		Language:     summaryLanguage,
 		Brief:        brief,
 		SourceLength: sourceLen,
+		Timestamps:   in.Kind == "video" && opts.IncludeTimestamps,
 	})
 
 	var usage llm.Usage
@@ -137,13 +140,22 @@ func (s *Summarizer) Summarize(ctx context.Context, in Input, opts Options) (Sum
 	}
 	condensed := parsed
 
+	// 视频要点开头的 [mm:ss] 拆成 KeyPoint.Timestamp，正文不保留前缀。
 	keyPoints := make([]KeyPoint, 0, len(condensed.KeyPoints))
 	for _, p := range condensed.KeyPoints {
-		keyPoints = append(keyPoints, KeyPoint{Text: p})
+		ts, rest := splitLeadingTimestamp(p)
+		text := strings.TrimSpace(rest)
+		if text == "" {
+			continue
+		}
+		keyPoints = append(keyPoints, KeyPoint{Text: text, Timestamp: ts})
 	}
 	sections := condensed.Sections
 	if sections == nil {
 		sections = []Section{}
+	}
+	if in.Kind == "video" && opts.IncludeTimestamps {
+		sections = applySectionTimestamps(sections)
 	}
 	title := condensed.Title
 	if title == nil {
@@ -151,16 +163,18 @@ func (s *Summarizer) Summarize(ctx context.Context, in Input, opts Options) (Sum
 	}
 
 	out := Summary{
-		Title:     title,
-		Abstract:  condensed.Abstract,
-		KeyPoints: keyPoints,
-		Sections:  sections,
-		Images:    []ImageRef{},
+		Title:      title,
+		Abstract:   condensed.Abstract,
+		KeyPoints:  keyPoints,
+		Sections:   sections,
+		Images:     []ImageRef{},
+		Transcript: in.Transcript,
 		Provenance: Provenance{
-			InputKind:   in.Kind,
-			Provider:    s.provider.Name(),
-			Model:       s.provider.Model(),
-			ProcessedAt: s.now().UTC(),
+			InputKind:     in.Kind,
+			Provider:      s.provider.Name(),
+			Model:         s.provider.Model(),
+			ProcessedAt:   s.now().UTC(),
+			HadTranscript: in.Transcript != nil,
 		},
 		Usage: s.usageSummary(usage, calls),
 	}

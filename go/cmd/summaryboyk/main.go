@@ -28,6 +28,7 @@ import (
 	"summaryboyk/internal/service"
 	"summaryboyk/internal/setup"
 	"summaryboyk/internal/summary"
+	"summaryboyk/internal/transcribe"
 	"summaryboyk/internal/tui"
 )
 
@@ -197,11 +198,12 @@ func runSummarize(args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
 	defer cancel()
 
-	// 输入归一化：text / html / url 三选一。
+	// 输入归一化：text / html / url / video 四选一。
 	var (
-		kind      = "text"
-		title     *string
-		sourceURL string
+		kind       = "text"
+		title      *string
+		sourceURL  string
+		transcript *summary.Transcript
 	)
 	switch {
 	case pageURL != "":
@@ -216,6 +218,18 @@ func runSummarize(args []string) error {
 			t := extracted.Title
 			title = &t
 		}
+	case filePath != "" && isVideoFile(filePath):
+		if _, err := os.Stat(filePath); err != nil {
+			return err
+		}
+		tr, err := transcribe.Audio(ctx, filePath, transcribe.Options{})
+		if err != nil {
+			return err
+		}
+		transcript = tr
+		text = transcribe.PromptText(tr, opts.IncludeTimestamps, 30)
+		kind = "video"
+		sourceURL = filePath
 	case htmlText != "" || (filePath != "" && isHTMLFile(filePath)):
 		if htmlText == "" {
 			data, err := os.ReadFile(filePath)
@@ -261,7 +275,7 @@ func runSummarize(args []string) error {
 		return err
 	}
 	s := summary.New(provider)
-	result, err := s.Summarize(ctx, summary.Input{Kind: kind, Text: text, Title: title}, opts)
+	result, err := s.Summarize(ctx, summary.Input{Kind: kind, Text: text, Title: title, Transcript: transcript}, opts)
 	if err != nil {
 		return err
 	}
@@ -299,6 +313,17 @@ func runSummarize(args []string) error {
 func isHTMLFile(path string) bool {
 	lower := strings.ToLower(path)
 	return strings.HasSuffix(lower, ".html") || strings.HasSuffix(lower, ".htm") || strings.HasSuffix(lower, ".xhtml")
+}
+
+// isVideoFile 判断路径是否是需要转录的视频/音频文件（交给 ffmpeg + whisper-cli）。
+func isVideoFile(path string) bool {
+	lower := strings.ToLower(path)
+	for _, ext := range []string{".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi", ".flv", ".ts", ".m4a", ".mp3", ".wav", ".aac", ".flac", ".ogg"} {
+		if strings.HasSuffix(lower, ext) {
+			return true
+		}
+	}
+	return false
 }
 
 // runServe 启动本地 HTTP 服务。默认只绑定 127.0.0.1，不向局域网暴露主机与 API key。
@@ -1014,7 +1039,7 @@ summarize options:
   --style condensed|outline
   --language zh-Hans|en|...
   --text "..."            直接传入文本
-  --file path             文本文件，或 .html/.htm 文件（自动按 HTML 提取）
+  --file path             文本文件，.html/.htm（按 HTML 提取），或视频/音频（ffmpeg + whisper 转录）
   --html "..."            传入 HTML 字符串
   --url URL               抓取网页并用 Readability 提取正文后总结
   --base-url URL          --html 的相对链接解析基准

@@ -89,7 +89,7 @@ func stripMetaParsed(p Parsed) Parsed {
 	out.Abstract = StripMeta(p.Abstract)
 	out.KeyPoints = make([]string, 0, len(p.KeyPoints))
 	for _, k := range p.KeyPoints {
-		s := strings.TrimSpace(StripMeta(k))
+		s := stripMetaKeepTimestamp(k)
 		if s != "" {
 			out.KeyPoints = append(out.KeyPoints, s)
 		}
@@ -100,7 +100,7 @@ func stripMetaParsed(p Parsed) Parsed {
 		s.Heading = StripMeta(sec.Heading)
 		s.Points = make([]KeyPoint, 0, len(sec.Points))
 		for _, pt := range sec.Points {
-			pt.Text = StripMeta(pt.Text)
+			pt.Text = stripMetaKeepTimestamp(pt.Text)
 			s.Points = append(s.Points, pt)
 		}
 		out.Sections = append(out.Sections, s)

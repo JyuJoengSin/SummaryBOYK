@@ -27,6 +27,7 @@ import (
 	"summaryboyk/internal/extract"
 	"summaryboyk/internal/llm"
 	"summaryboyk/internal/summary"
+	"summaryboyk/internal/transcribe"
 )
 
 // MaxRequestBytes 限制请求体大小（10 MiB），覆盖 base64 截图与整页 HTML。
@@ -224,7 +225,7 @@ func (h *Handler) handleSummarize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	input, opts, err := toInput(req)
+	input, opts, err := toInputContext(r.Context(), req)
 	if err != nil {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
 		return
@@ -241,25 +242,67 @@ func (h *Handler) handleSummarize(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, result)
 }
 
+// toInputContext 同 toInput，但 video 输入需要调用 ffmpeg/whisper-cli 转录。
+func toInputContext(ctx context.Context, req Request) (summary.Input, summary.Options, error) {
+	if strings.ToLower(strings.TrimSpace(req.Kind)) != "video" {
+		return toInput(req)
+	}
+	opts := requestOptions(req.Options)
+	if err := validateStyle(opts); err != nil {
+		return summary.Input{}, opts, err
+	}
+	var path string
+	if req.Path != nil {
+		path = strings.TrimSpace(*req.Path)
+	}
+	if path == "" {
+		return summary.Input{}, opts, errors.New("video input requires path")
+	}
+	tr, err := transcribe.Audio(ctx, path, transcribe.Options{})
+	if err != nil {
+		return summary.Input{}, opts, err
+	}
+	text := transcribe.PromptText(tr, opts.IncludeTimestamps, 30)
+	in := summary.Input{Kind: "video", Text: text, Transcript: tr}
+	if req.Title != nil && strings.TrimSpace(*req.Title) != "" {
+		t := strings.TrimSpace(*req.Title)
+		in.Title = &t
+	}
+	return in, opts, nil
+}
+
+func requestOptions(o *RequestOptions) summary.Options {
+	opts := summary.DefaultOptions()
+	if o == nil {
+		return opts
+	}
+	if o.Language != "" {
+		opts.Language = o.Language
+	}
+	if o.Style != "" {
+		opts.Style = summary.Style(o.Style)
+	}
+	if o.IncludeTimestamps != nil {
+		opts.IncludeTimestamps = *o.IncludeTimestamps
+	}
+	if o.ChunkSize != nil && *o.ChunkSize > 0 {
+		opts.ChunkSize = *o.ChunkSize
+	}
+	return opts
+}
+
+func validateStyle(opts summary.Options) error {
+	if opts.Style != summary.StyleCondensed && opts.Style != summary.StyleOutline {
+		return fmt.Errorf("unknown style: %s", opts.Style)
+	}
+	return nil
+}
+
 // toInput 把请求归一化为 Summarizer 输入与选项。
 func toInput(req Request) (summary.Input, summary.Options, error) {
-	opts := summary.DefaultOptions()
-	if req.Options != nil {
-		if req.Options.Language != "" {
-			opts.Language = req.Options.Language
-		}
-		if req.Options.Style != "" {
-			opts.Style = summary.Style(req.Options.Style)
-		}
-		if req.Options.IncludeTimestamps != nil {
-			opts.IncludeTimestamps = *req.Options.IncludeTimestamps
-		}
-		if req.Options.ChunkSize != nil && *req.Options.ChunkSize > 0 {
-			opts.ChunkSize = *req.Options.ChunkSize
-		}
-	}
-	if opts.Style != summary.StyleCondensed && opts.Style != summary.StyleOutline {
-		return summary.Input{}, opts, fmt.Errorf("unknown style: %s", opts.Style)
+	opts := requestOptions(req.Options)
+	if err := validateStyle(opts); err != nil {
+		return summary.Input{}, opts, err
 	}
 
 	content := ""
@@ -308,7 +351,7 @@ func toInput(req Request) (summary.Input, summary.Options, error) {
 	case "screenshot":
 		return summary.Input{}, opts, errors.New("unsupported input: screenshot OCR is not available in the Go server yet")
 	case "video":
-		return summary.Input{}, opts, errors.New("unsupported input: video pipeline is not implemented yet")
+		return summary.Input{}, opts, errors.New("video input requires transcription; handled by toInputContext")
 	case "":
 		return summary.Input{}, opts, errors.New("missing kind")
 	default:

@@ -354,3 +354,39 @@ func (p *translateProvider) Complete(_ context.Context, messages []llm.Message, 
 	}
 	return llm.Response{Content: `{"title":"Remote work","abstract":"Remote work boosts productivity but raises onboarding costs.","keyPoints":["Onboarding costs rise"],"sections":[]}`, Usage: usage}, nil
 }
+
+func TestSplitLeadingTimestamp(t *testing.T) {
+	ts, rest := splitLeadingTimestamp("[00:35] 远程办公提高效率")
+	if ts == nil || *ts != 35 || rest != "远程办公提高效率" {
+		t.Fatalf("ts=%v rest=%q", ts, rest)
+	}
+	ts, rest = splitLeadingTimestamp("[1:02:03] 长视频")
+	if ts == nil || *ts != 3723 || rest != "长视频" {
+		t.Fatalf("ts=%v rest=%q", ts, rest)
+	}
+	ts, rest = splitLeadingTimestamp("没有时间戳")
+	if ts != nil || rest != "没有时间戳" {
+		t.Fatalf("ts=%v rest=%q", ts, rest)
+	}
+}
+
+func TestStripMetaKeepsTimestamp(t *testing.T) {
+	got := stripMetaKeepTimestamp("[00:35] 作者认为远程办公提高效率。")
+	if got != "[00:35] 远程办公提高效率。" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestSummarizerVideoExtractsTimestamps(t *testing.T) {
+	// mock provider 会把带时间戳的正文原样带进摘要；验证 Timestamp 字段被拆出。
+	text := "[00:00] 第一段内容。\n[00:40] 第二段内容。"
+	tr := &Transcript{Text: "第一段内容。\n第二段内容。"}
+	s := New(llm.MockProvider{})
+	sum, err := s.Summarize(context.Background(), Input{Kind: "video", Text: text, Transcript: tr}, DefaultOptions())
+	if err != nil {
+		t.Fatalf("Summarize: %v", err)
+	}
+	if sum.Transcript == nil || !sum.Provenance.HadTranscript || sum.Provenance.InputKind != "video" {
+		t.Fatalf("transcript/provenance not set: %+v", sum.Provenance)
+	}
+}

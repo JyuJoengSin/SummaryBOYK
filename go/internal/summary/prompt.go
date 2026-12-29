@@ -18,6 +18,8 @@ type SystemPromptInput struct {
 	Brief bool
 	// SourceLength 是原文字符数，用于给出具体篇幅预算；0 表示不给数字。
 	SourceLength int
+	// Timestamps 为 true 时正文每段带 [mm:ss] 时间戳，允许要点引用具体时刻。
+	Timestamps bool
 }
 
 // OutputBudget 返回输出总字数（abstract + keyPoints + sections，不含 title）的预算区间。
@@ -55,6 +57,11 @@ func System(in SystemPromptInput) string {
 	languageRule := "- 输出语言：与原文一致"
 	if in.Language != "" {
 		languageRule = "- 输出语言：" + in.Language
+	}
+
+	timestampsRule := ""
+	if in.Timestamps {
+		timestampsRule = "\n时间戳规则：输入是逐段带 [mm:ss] 时间戳的转录文本；凡涉及具体时刻的事件，在要点开头保留对应的 [mm:ss]。"
 	}
 
 	n := in.SourceLength
@@ -100,7 +107,7 @@ func System(in SystemPromptInput) string {
 - 只使用给定文本中的信息，禁止补充外部知识。
 %s
 %s
-%s
+%s%s
 
 输出必须是 JSON 对象，字段如下：
 {
@@ -109,7 +116,7 @@ func System(in SystemPromptInput) string {
   "keyPoints": ["要点"],
   "sections": [{"heading": "小节标题", "points": ["要点"]}]
 }
-只输出 JSON，不要其他文字。不涉及图片，不要输出图片字段。`, languageRule, styleRule, budgetRule)
+只输出 JSON，不要其他文字。不涉及图片，不要输出图片字段。`, languageRule, styleRule, budgetRule, timestampsRule)
 }
 
 // RefineSystem 构造 Chain-of-Density 提纯提示词：找出初稿遗漏的实体，在相同字数内融合进去，并删掉空话。
